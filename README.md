@@ -1,0 +1,20 @@
+# ムラサメ様の髪飾りをレイトレーシングでつくりたい
+
+
+
+最低限必要そうなコマンド
+
+```
+grep -m1 "model name" /proc/cpuinfo
+lscpu | grep -E "Thread|Core|Socket"
+```
+
+
+
+
+```
+g++ -O3 -march=native -fopenmp -std=c++17 main.cpp -o raytracer
+
+OMP_NUM_THREADS= 4
+./raytracer 48 1024 1024 icon
+```
