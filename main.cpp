@@ -246,8 +246,20 @@ constexpr double BAND_OFFSET    = 0.28;   // 帯の位置（蝶の中心から�
 constexpr double BAND_WIDTH     = 0.06;   // 帯の太さ（同上）
 constexpr double BAND_SOFT      = 0.025;  // 帯の縁のぼかし
 constexpr double BAND_STRENGTH  = 0.40;   // 帯の明るさ
+// ===== リアル（物理ベース）の設定：ILLUST = false のとき使う =====
+constexpr double LIGHT_ANGLE_DEG  = 6.0;    // ライトの見かけの大きさ（大きいほど影のふちがやわらかい）
+// キーライトは左上から。右上からだと、平らな蝶にちょうど映り込んで真っ白に飛ぶため（撮影でも避ける配置）
+const Vec3 REAL_KEY_DIR = Vec3(-0.45, 0.85, 0.45).normalize();
+constexpr double KEY_IRR = ENV_KEY * 2.0 * PI / 25.0;   // キーライトの明るさ（以前の空のライトと同じ明るさに換算）
+constexpr double RIM_IRR = ENV_RIM * 2.0 * PI / 9.0;    // リムライトの明るさ
+// ソフトボックス：大きな四角い光。平らなツヤ面にきれいな映り込みを作る（商品撮影の定番）
+const Vec3 SOFTBOX_DIR = Vec3(0.30, 0.62, 0.72).normalize();
+constexpr double SOFTBOX_HALF_W_DEG = 14.0;   // 横の大きさ（半分）
+constexpr double SOFTBOX_HALF_H_DEG = 7.0;    // 縦の大きさ（半分）
+constexpr double SOFTBOX_L = 1.3;             // 明るさ
+
 // 輪郭線
-constexpr bool   OUTLINE        = true;
+constexpr bool   OUTLINE        = ILLUST;   // 輪郭線はイラスト風のときだけ
 constexpr int    OUTLINE_RGB[3] = {48, 22, 64};   // 線の色（濃い紫）sRGB
 constexpr double OUTLINE_WIDTH  = 1.0 / 450.0;    // 線の太さ（画像の幅に対する割合）
 constexpr double OUTLINE_DEPTH  = 0.04;           // 奥行きがこの割合以上ずれたら線を引く（重なった部品の境目）
@@ -291,7 +303,7 @@ inline Vec3 orient(const Vec3& p) {
 
 // スタジオ風HDRI環境の簡易プロシージャル光源（ハイライトが綺麗に映える）
 // with_lights=false のときは空のグラデーションだけ返す（ライトは直接計算するので二重に数えない）
-Vec3 sample_environment(const Vec3& dir, bool with_lights = true) {
+Vec3 sample_environment(const Vec3& dir, bool with_lights = true, bool with_softbox = true) {
     Vec3 d = dir.normalize();
     // 右上からの強いキーライト（金のビーズと蝶のベベルにハイライトを作る）
     double key = with_lights ? std::pow(std::max(0.0, d.dot(KEY_DIR)), 24.0) * ENV_KEY : 0.0;
@@ -300,13 +312,54 @@ Vec3 sample_environment(const Vec3& dir, bool with_lights = true) {
     // 全体の優しいグラデーション背景（色を濁らせないよう、ほぼ無彩色に）
     double t = 0.5 * (d.y + 1.0);
     Vec3 sky = Vec3(0.96, 0.95, 0.98) * t + Vec3(0.70, 0.68, 0.74) * (1.0 - t);
-    return sky * ENV_SKY + Vec3(1.0, 0.96, 0.90) * key + Vec3(0.85, 0.90, 1.0) * rim;
+    Vec3 env = sky * ENV_SKY + Vec3(1.0, 0.96, 0.90) * key + Vec3(0.85, 0.90, 1.0) * rim;
+    // リアル：ソフトボックス（ライトの直接計算には入れず、映り込みと照り返しだけで効く）
+    if (!ILLUST && with_softbox) {
+        double c = d.dot(SOFTBOX_DIR);
+        if (c > 0.0) {
+            Vec3 su = SOFTBOX_DIR.cross(Vec3(0, 1, 0)).normalize();
+            Vec3 sv = su.cross(SOFTBOX_DIR);
+            double x = d.dot(su) / c, y = d.dot(sv) / c;
+            if (std::abs(x) < std::tan(SOFTBOX_HALF_W_DEG * PI / 180.0) &&
+                std::abs(y) < std::tan(SOFTBOX_HALF_H_DEG * PI / 180.0))
+                env = env + Vec3(1.0, 0.98, 0.96) * SOFTBOX_L;
+        }
+    }
+    return env;
 }
 
 // モンテカルロ・パストレーシング本体
 double smoothstep(double e0, double e1, double x) {
     double t = std::clamp((x - e0) / (e1 - e0), 0.0, 1.0);
     return t * t * (3.0 - 2.0 * t);
+}
+
+// ---- 物理ベースの反射（GGX マイクロファセット）----
+double ggx_D(double nh, double a2) {
+    double d = nh * nh * (a2 - 1.0) + 1.0;
+    return a2 / (PI * d * d);
+}
+double smith_G1(double x, double a2) {
+    return 2.0 * x / (x + std::sqrt(a2 + (1.0 - a2) * x * x));
+}
+Vec3 fresnel_schlick(const Vec3& F0, double c) {
+    double m = std::pow(1.0 - std::clamp(c, 0.0, 1.0), 5.0);
+    return F0 + (Vec3(1.0) - F0) * m;
+}
+void make_basis(const Vec3& n, Vec3& t, Vec3& b) {
+    Vec3 a = std::abs(n.x) > 0.9 ? Vec3(0, 1, 0) : Vec3(1, 0, 0);
+    t = a.cross(n).normalize();
+    b = n.cross(t);
+}
+// 向き d を中心に、角度 ang の円錐の中からランダムな向き（大きさのあるライト用）
+Vec3 cone_dir(const Vec3& d, double ang, RNG& rng) {
+    double cmax = std::cos(ang);
+    double z = 1.0 - rng.next() * (1.0 - cmax);
+    double s = std::sqrt(std::max(0.0, 1.0 - z * z));
+    double phi = 2.0 * PI * rng.next();
+    Vec3 t, b;
+    make_basis(d, t, b);
+    return (t * (std::cos(phi) * s) + b * (std::sin(phi) * s) + d * z).normalize();
 }
 
 // 光源の方向に何もなければ true（影の判定）
@@ -319,12 +372,13 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
     Vec3 throughput(1.0);
     Vec3 radiance(0.0);
     bool specular_path = true;   // カメラから直接 or 鏡面反射で来た光線か
+    bool glossy_bounce = true;   // リアル：直前がツヤの反射か（ソフトボックスの形はツヤにだけ映す）
 
     for (int depth = 0; depth < max_depth; ++depth) {
         HitRecord rec;
         if (!bvh.hit(r, rec)) {
             // 拡散反射のあとはライトを直接計算済みなので、空だけを足す（粒の原因だった二重カウントを防ぐ）
-            radiance = radiance + throughput * sample_environment(r.d, specular_path);
+            radiance = radiance + throughput * sample_environment(r.d, specular_path, glossy_bounce);
             break;
         }
 
@@ -377,6 +431,70 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
             Vec3 offset = (next_dir.dot(gn) > 0 ? gn : -gn) * 1e-4;
             r = {rec.pos + offset, next_dir};
             specular_path = true;
+        }
+        // 2R. リアル：GGX の反射（金属＝色付きの鏡面、それ以外＝色の付いた下地＋透明なツヤの層）
+        else if (!ILLUST) {
+            Vec3 v = -unit_d;
+            double nv = std::max(1e-4, n.dot(v));
+            bool metal = mat.metallic > 0.5;
+            double rough = std::max(0.03, mat.roughness);
+            double a2 = rough * rough * rough * rough;          // alpha = rough^2
+            Vec3 F0 = metal ? mat.color : Vec3(0.04);           // 樹脂・エナメル・塗装は屈折率 1.5 相当
+            Vec3 Fv = fresnel_schlick(F0, nv);
+            Vec3 kd = metal ? Vec3(0.0) : mat.color * (1.0 - Fv.x);   // ツヤで反射しなかった分が下地に入る
+
+            // (a) ライトを直接計算（拡散もツヤも）。ライトに大きさを持たせて影のふちをやわらかく
+            auto direct = [&](const Vec3& ldir, double irr, const Vec3& lcol) {
+                Vec3 l = cone_dir(ldir, LIGHT_ANGLE_DEG * PI / 180.0, rng);
+                double nl = n.dot(l);
+                if (nl <= 0.0 || gn.dot(l) <= 0.0 || !visible(bvh, p_off, l)) return;
+                Vec3 h = (v + l).normalize();
+                double nh = std::max(0.0, n.dot(h)), vh = std::max(0.0, v.dot(h));
+                Vec3 F = fresnel_schlick(F0, vh);
+                double D = ggx_D(nh, a2);
+                double G = smith_G1(nl, a2) * smith_G1(nv, a2);
+                Vec3 spec = F * (D * G / (4.0 * nl * nv));
+                Vec3 diff = kd * (1.0 / PI);
+                radiance = radiance + throughput * lcol * (spec + diff) * (nl * irr);
+            };
+            direct(REAL_KEY_DIR, KEY_IRR, Vec3(1.0, 0.96, 0.90));
+            direct(RIM_DIR, RIM_IRR, Vec3(0.85, 0.90, 1.0));
+            // ソフトボックスの光：マットな下地にはここで直接（向きと面積から明るさを換算）
+            {
+                static const double sb_omega = 4.0 * std::tan(SOFTBOX_HALF_W_DEG * PI / 180.0)
+                                                   * std::tan(SOFTBOX_HALF_H_DEG * PI / 180.0);
+                double nl = n.dot(SOFTBOX_DIR);
+                if (!metal && nl > 0.0 && visible(bvh, p_off, SOFTBOX_DIR))
+                    radiance = radiance + throughput * kd * (1.0 / PI) * Vec3(1.0, 0.98, 0.96) * (SOFTBOX_L * sb_omega * nl);
+            }
+
+            // (b) 次の向きを選ぶ：ツヤ（GGX の分布に従う）か拡散（cos 分布）
+            double p_spec = metal ? 1.0 : std::clamp(Fv.x * 2.0 + 0.15, 0.15, 0.85);
+            Vec3 l;
+            if (rng.next() < p_spec) {
+                double u1 = rng.next(), u2 = rng.next();
+                double cos_t = std::sqrt((1.0 - u2) / (1.0 + (a2 - 1.0) * u2));
+                double sin_t = std::sqrt(std::max(0.0, 1.0 - cos_t * cos_t));
+                double phi = 2.0 * PI * u1;
+                Vec3 t, b;
+                make_basis(n, t, b);
+                Vec3 h = (t * (std::cos(phi) * sin_t) + b * (std::sin(phi) * sin_t) + n * cos_t).normalize();
+                l = h * (2.0 * v.dot(h)) - v;
+                double nl = n.dot(l);
+                if (nl <= 0.0 || gn.dot(l) <= 0.0) break;
+                double nh = std::max(1e-6, n.dot(h)), vh = std::max(0.0, v.dot(h));
+                Vec3 F = fresnel_schlick(F0, vh);
+                double G = smith_G1(nl, a2) * smith_G1(nv, a2);
+                throughput = throughput * F * (G * vh / (nv * nh) / p_spec);
+                glossy_bounce = true;
+            } else {
+                l = (n + rng.in_unit_sphere().normalize()).normalize();
+                if (gn.dot(l) <= 0.0) l = gn;
+                throughput = throughput * kd / (1.0 - p_spec);
+                glossy_bounce = false;
+            }
+            r = {p_off, l};
+            specular_path = false;      // ライトは直接計算済みなので、空にはライトを映さない
         }
         // 2. 金属反射（金のビーズ鎖など）
         else if (mat.metallic > rng.next()) {
