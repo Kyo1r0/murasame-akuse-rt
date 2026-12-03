@@ -229,15 +229,31 @@ constexpr double SATURATION   = 1.10;  // 彩度（1.0 で無補正）
 // （Blender 書き出し時に Forward/Up を直した場合は false に）
 constexpr bool   FIX_ORIENTATION = true;
 constexpr double PATTERN_THICKEN = 1.0;   // 蝶の模様を本体から浮かせる倍率（Blender側で手前に出したので 1.0 でOK）
+// ===== カメラ（構図）の設定 =====
+struct CamParams {
+    double yaw_deg;      // 左右の振り（＋で右から見る）
+    double pitch_deg;    // 上下の振り（＋で少し上から）
+    double roll_deg;     // 画面内の傾き（0でまっすぐ）
+    double margin;       // 余白（1.0 でぎりぎり）
+    double fov_deg;      // 縦の画角（狭いほど望遠で歪みが少ない）
+    double shift_x;      // 構図の左右（＋で被写体が左へ、−で右へ）。範囲の幅に対する割合
+    double shift_y;      // 構図の上下（＋で被写体が下へ、−で上へ）。範囲の高さに対する割合
+    bool   frame_butterfly;  // true=蝶だけに合わせる / false=全体（リボンの端まで）に合わせる
+};
+// 通常モード：参考画像のように、蝶とリボンの蝶結び・垂れた端まで入れた縦長の構図
+constexpr CamParams FULL_CAM = {18.0, 22.0, 0.0, 1.14, 32.0, 0.03, 0.0, false};
+
 // ===== アイコンモード（./raytracer SPP 幅 高さ icon で有効） =====
 constexpr double ICON_YAW_DEG   = 18.0;   // 左右の振り（＋で右から見る）
-constexpr double ICON_PITCH_DEG = 10.0;   // 上下の振り（＋で少し上から）
+constexpr double ICON_PITCH_DEG = 22.0;   // 上下の振り（＋で少し上から）
 constexpr double ICON_ROLL_DEG  = -8.0;   // 画面内の傾き（0でまっすぐ）
 constexpr double ICON_MARGIN    = 1.45;   // 余白（SNSは丸く切り抜かれるので 1.3〜1.5）
 constexpr double ICON_FOV_DEG   = 30.0;   // 画角（狭いほど望遠で歪みが少ない）
 constexpr double ICON_SHIFT_Y   = -0.05;   // 構図の上下（＋で蝶が下がる、−で上がる）
 constexpr bool   ICON_FRAME_BUTTERFLY = true;  // true=蝶を大きく / false=鎖の先まで全部
 constexpr int    ICON_BG[3] = {204, 230, 199}; // 背景色 sRGB（ムラサメの髪っぽい淡い緑）
+constexpr CamParams ICON_CAM = {ICON_YAW_DEG, ICON_PITCH_DEG, ICON_ROLL_DEG, ICON_MARGIN,
+                                ICON_FOV_DEG, 0.0, ICON_SHIFT_Y, ICON_FRAME_BUTTERFLY};
 
 inline Vec3 orient(const Vec3& p) {
     return FIX_ORIENTATION ? Vec3(p.x, -p.z, p.y) : p;
@@ -444,46 +460,33 @@ int main(int argc, char** argv) {
     BVH bvh;
     bvh.build(std::move(tris));
 
-    // モデル全体のバウンディングボックスからカメラ位置を自動設定
-    Vec3 center = (scene_box.bmin + scene_box.bmax) * 0.5;
-    Vec3 size = scene_box.bmax - scene_box.bmin;
-    double dist = std::max(size.x, size.y) * 1.45;
-    Vec3 cam_pos = center + Vec3(dist * 0.15, dist * 0.05, dist);
+    // 指定の角度から、対象（蝶だけ or 全体）が画面に収まる距離にカメラを置く
+    const CamParams& cp = ICON ? ICON_CAM : FULL_CAM;
+    const AABB& fb = (cp.frame_butterfly && butterfly_box.bmin.x < INF) ? butterfly_box : scene_box;
+    Vec3 center = (fb.bmin + fb.bmax) * 0.5;
+    Vec3 size = fb.bmax - fb.bmin;
+    center.x += size.x * cp.shift_x;
+    center.y += size.y * cp.shift_y;
+
+    double fov = cp.fov_deg * PI / 180.0;
+    double half_h = std::tan(fov * 0.5);
+    double half_w = half_h * ((double)W / H);
+    // 縦横それぞれ収まる距離のうち遠いほう ＋ 奥行きの半分（手前に出ている部分のぶん）
+    double dist = std::max(size.x * 0.5 / half_w, size.y * 0.5 / half_h) * cp.margin + size.z * 0.5;
+
+    double yaw = cp.yaw_deg * PI / 180.0, pitch = cp.pitch_deg * PI / 180.0;
+    Vec3 view_dir(std::sin(yaw) * std::cos(pitch), std::sin(pitch), std::cos(yaw) * std::cos(pitch));
+    Vec3 cam_pos = center + view_dir * dist;
     Vec3 forward = (center - cam_pos).normalize();
     Vec3 right = forward.cross(Vec3(0, 1, 0)).normalize();
     Vec3 up = right.cross(forward).normalize();
+    // 画面内の傾き（forward 軸まわりに right/up を回す）
+    double roll = cp.roll_deg * PI / 180.0;
+    Vec3 r2 = right * std::cos(roll) + up * std::sin(roll);
+    Vec3 u2 = up * std::cos(roll) - right * std::sin(roll);
+    right = r2; up = u2;
 
     std::vector<unsigned char> img((size_t)W * H * 3);
-
-    double fov = 40.0 * PI / 180.0;
-    double half_h = std::tan(fov * 0.5);
-    double half_w = half_h * ((double)W / H);
-
-    if (ICON) {
-        // 構図の対象（蝶だけ or 全体）を画面に収まる距離から、指定の角度で見る
-        const AABB& fb = (ICON_FRAME_BUTTERFLY && butterfly_box.bmin.x < INF) ? butterfly_box : scene_box;
-        Vec3 c = (fb.bmin + fb.bmax) * 0.5;
-        Vec3 sz = fb.bmax - fb.bmin;
-        c.y += sz.y * ICON_SHIFT_Y;   // 構図の上下位置の微調整
-        double radius = std::max(sz.x, sz.y) * 0.5 * ICON_MARGIN;
-
-        fov = ICON_FOV_DEG * PI / 180.0;
-        half_h = std::tan(fov * 0.5);
-        half_w = half_h * ((double)W / H);
-        double d = radius / std::min(half_w, half_h);
-
-        double yaw = ICON_YAW_DEG * PI / 180.0, pitch = ICON_PITCH_DEG * PI / 180.0;
-        Vec3 view_dir(std::sin(yaw) * std::cos(pitch), std::sin(pitch), std::cos(yaw) * std::cos(pitch));
-        cam_pos = c + view_dir * d;
-        forward = (c - cam_pos).normalize();
-        right = forward.cross(Vec3(0, 1, 0)).normalize();
-        up = right.cross(forward).normalize();
-        // 画面内の傾き（forward 軸まわりに right/up を回す）
-        double roll = ICON_ROLL_DEG * PI / 180.0;
-        Vec3 r2 = right * std::cos(roll) + up * std::sin(roll);
-        Vec3 u2 = up * std::cos(roll) - right * std::sin(roll);
-        right = r2; up = u2;
-    }
 
     std::cout << "Rendering " << W << "x" << H << " (" << SPP << " spp) with "
               << omp_get_max_threads() << " threads..." << std::endl;
