@@ -1,0 +1,482 @@
+#define TINYOBJLOADER_IMPLEMENTATION
+#include "tiny_obj_loader.h"
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "stb_image_write.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <limits>
+#include <random>
+#include <string>
+#include <vector>
+#include <omp.h>
+
+constexpr double PI = 3.14159265358979323846;
+constexpr double INF = std::numeric_limits<double>::infinity();
+
+struct Vec3 {
+    double x, y, z;
+    Vec3(double v = 0) : x(v), y(v), z(v) {}
+    Vec3(double x, double y, double z) : x(x), y(y), z(z) {}
+    Vec3 operator+(const Vec3& b) const { return {x + b.x, y + b.y, z + b.z}; }
+    Vec3 operator-(const Vec3& b) const { return {x - b.x, y - b.y, z - b.z}; }
+    Vec3 operator-() const { return {-x, -y, -z}; }
+    Vec3 operator*(double s) const { return {x * s, y * s, z * s}; }
+    Vec3 operator*(const Vec3& b) const { return {x * b.x, y * b.y, z * b.z}; }
+    Vec3 operator/(double s) const { return {x / s, y / s, z / s}; }
+    double dot(const Vec3& b) const { return x * b.x + y * b.y + z * b.z; }
+    Vec3 cross(const Vec3& b) const {
+        return {y * b.z - z * b.y, z * b.x - x * b.z, x * b.y - y * b.x};
+    }
+    double length() const { return std::sqrt(dot(*this)); }
+    Vec3 normalize() const { double l = length(); return l > 0 ? (*this) / l : Vec3(0); }
+    double operator[](int i) const { return i == 0 ? x : (i == 1 ? y : z); }
+};
+
+struct Ray { Vec3 o, d; };
+
+struct Material {
+    Vec3 color{0.8};
+    double metallic = 0.0;
+    double roughness = 0.4;
+    double transmission = 0.0;
+    double ior = 1.5;
+    double clearcoat = 0.5;   // 表面のツヤ（エナメル感）の強さ
+};
+
+struct Triangle {
+    Vec3 v0, v1, v2;
+    Vec3 n0, n1, n2;
+    int mat_id;
+    Vec3 centroid() const { return (v0 + v1 + v2) / 3.0; }
+};
+
+struct AABB {
+    Vec3 bmin{INF}, bmax{-INF};
+    void expand(const Vec3& p) {
+        bmin = {std::min(bmin.x, p.x), std::min(bmin.y, p.y), std::min(bmin.z, p.z)};
+        bmax = {std::max(bmax.x, p.x), std::max(bmax.y, p.y), std::max(bmax.z, p.z)};
+    }
+    void expand(const AABB& box) { expand(box.bmin); expand(box.bmax); }
+    bool hit(const Ray& r, double t_min, double t_max) const {
+        for (int a = 0; a < 3; ++a) {
+            double invD = 1.0 / r.d[a];
+            double t0 = (bmin[a] - r.o[a]) * invD;
+            double t1 = (bmax[a] - r.o[a]) * invD;
+            if (invD < 0.0) std::swap(t0, t1);
+            t_min = t0 > t_min ? t0 : t_min;
+            t_max = t1 < t_max ? t1 : t_max;
+            if (t_max < t_min) return false;
+        }
+        return true;
+    }
+};
+
+struct HitRecord {
+    double t = INF;
+    Vec3 pos, normal, geo_normal;
+    int mat_id = 0;
+};
+
+// Möller–Trumbore 法による高速レイ・三角形交差判定
+bool intersect_triangle(const Ray& r, const Triangle& tri, double t_max, HitRecord& rec) {
+    Vec3 e1 = tri.v1 - tri.v0;
+    Vec3 e2 = tri.v2 - tri.v0;
+    Vec3 h = r.d.cross(e2);
+    double a = e1.dot(h);
+    if (std::abs(a) < 1e-12) return false;
+    double f = 1.0 / a;
+    Vec3 s = r.o - tri.v0;
+    double u = f * s.dot(h);
+    if (u < 0.0 || u > 1.0) return false;
+    Vec3 q = s.cross(e1);
+    double v = f * r.d.dot(q);
+    if (v < 0.0 || u + v > 1.0) return false;
+    double t = f * e2.dot(q);
+    if (t > 1e-6 && t < t_max) {
+        rec.t = t;
+        rec.pos = r.o + r.d * t;
+        double w = 1.0 - u - v;
+        rec.geo_normal = e1.cross(e2).normalize();
+        Vec3 sn = (tri.n0 * w + tri.n1 * u + tri.n2 * v).normalize();
+        // スムーズ法線が面と逆向きなら面法線を使う（黒い斑点対策）
+        if (sn.dot(rec.geo_normal) < 0) sn = -sn;
+        rec.normal = sn;
+        rec.mat_id = tri.mat_id;
+        return true;
+    }
+    return false;
+}
+
+// BVH (Bounding Volume Hierarchy)
+struct BVHNode {
+    AABB box;
+    int left = -1, right = -1;
+    int start = 0, count = 0;
+};
+
+class BVH {
+public:
+    std::vector<Triangle> tris;
+    std::vector<BVHNode> nodes;
+
+    void build(std::vector<Triangle>&& input_tris) {
+        tris = std::move(input_tris);
+        nodes.reserve(tris.size() * 2);
+        build_recursive(0, (int)tris.size());
+    }
+
+    bool hit(const Ray& r, HitRecord& rec) const {
+        return hit_node(0, r, rec);
+    }
+
+private:
+    int build_recursive(int start, int end) {
+        int node_idx = (int)nodes.size();
+        nodes.emplace_back();
+        AABB box;
+        for (int i = start; i < end; ++i) {
+            box.expand(tris[i].v0);
+            box.expand(tris[i].v1);
+            box.expand(tris[i].v2);
+        }
+        nodes[node_idx].box = box;
+        int count = end - start;
+        if (count <= 4) {
+            nodes[node_idx].start = start;
+            nodes[node_idx].count = count;
+            return node_idx;
+        }
+        Vec3 extent = box.bmax - box.bmin;
+        int axis = (extent.x > extent.y && extent.x > extent.z) ? 0 : (extent.y > extent.z ? 1 : 2);
+        int mid = (start + end) / 2;
+        std::nth_element(tris.begin() + start, tris.begin() + mid, tris.begin() + end,
+            [axis](const Triangle& a, const Triangle& b) {
+                return a.centroid()[axis] < b.centroid()[axis];
+            });
+        int l = build_recursive(start, mid);
+        int r = build_recursive(mid, end);
+        nodes[node_idx].left = l;
+        nodes[node_idx].right = r;
+        return node_idx;
+    }
+
+    bool hit_node(int idx, const Ray& r, HitRecord& rec) const {
+        const auto& node = nodes[idx];
+        if (!node.box.hit(r, 1e-6, rec.t)) return false;
+        if (node.count > 0) {
+            bool any_hit = false;
+            for (int i = 0; i < node.count; ++i) {
+                if (intersect_triangle(r, tris[node.start + i], rec.t, rec)) any_hit = true;
+            }
+            return any_hit;
+        }
+        bool h1 = hit_node(node.left, r, rec);
+        bool h2 = hit_node(node.right, r, rec);
+        return h1 || h2;
+    }
+};
+
+// 乱数ユーティリティ
+struct RNG {
+    std::mt19937_64 gen;
+    std::uniform_real_distribution<double> dist{0.0, 1.0};
+    RNG(uint64_t seed) : gen(seed) {}
+    double next() { return dist(gen); }
+    Vec3 in_unit_sphere() {
+        while (true) {
+            Vec3 p(next() * 2 - 1, next() * 2 - 1, next() * 2 - 1);
+            if (p.dot(p) < 1.0) return p;
+        }
+    }
+};
+
+Vec3 reflect(const Vec3& v, const Vec3& n) { return v - n * (2.0 * v.dot(n)); }
+
+bool refract(const Vec3& uv, const Vec3& n, double etai_over_etat, Vec3& refracted) {
+    double cos_theta = std::min((-uv).dot(n), 1.0);
+    Vec3 r_out_perp = (uv + n * cos_theta) * etai_over_etat;
+    double k = 1.0 - r_out_perp.dot(r_out_perp);
+    if (k < 0.0) return false;
+    refracted = r_out_perp - n * std::sqrt(k);
+    return true;
+}
+
+// Schlick 近似（ref_idx は相対屈折率 n1/n2 でも n2/n1 でも同じ R0 になる）
+double schlick(double cosine, double ref_idx) {
+    double r0 = (1.0 - ref_idx) / (1.0 + ref_idx);
+    r0 = r0 * r0;
+    return r0 + (1.0 - r0) * std::pow(1.0 - cosine, 5.0);
+}
+
+// sRGB (0-255) → リニア色。画面で選んだ色をそのまま使えるようにする
+Vec3 srgb(int r, int g, int b) {
+    auto f = [](int c) { return std::pow(c / 255.0, 2.2); };
+    return {f(r), f(g), f(b)};
+}
+
+// ===== 調整用パラメータ =====
+constexpr double ENV_SKY      = 0.60;  // 背景の明るさ（上げると全体が白っぽくなる）
+constexpr double ENV_KEY      = 6.5;   // キーライトの強さ
+constexpr double ENV_RIM      = 2.2;   // リムライトの強さ
+constexpr double EXPOSURE     = 1.25;  // 露出
+constexpr double SATURATION   = 1.10;  // 彩度（1.0 で無補正）
+// このOBJは「-Z が上・+Y が正面」で書き出されているので Y-up に回転する
+// （Blender 書き出し時に Forward/Up を直した場合は false に）
+constexpr bool   FIX_ORIENTATION = true;
+constexpr double PATTERN_THICKEN = 1.45;  // 蝶の模様を本体から浮かせる倍率
+inline Vec3 orient(const Vec3& p) {
+    return FIX_ORIENTATION ? Vec3(p.x, -p.z, p.y) : p;
+}
+
+// スタジオ風HDRI環境の簡易プロシージャル光源（ハイライトが綺麗に映える）
+Vec3 sample_environment(const Vec3& dir) {
+    Vec3 d = dir.normalize();
+    // 右上からの強いキーライト（金のビーズと蝶のベベルにハイライトを作る）
+    Vec3 key_dir = Vec3(0.6, 0.7, 0.8).normalize();
+    double key = std::pow(std::max(0.0, d.dot(key_dir)), 24.0) * ENV_KEY;
+    // 左側からの柔らかいリムライト
+    Vec3 rim_dir = Vec3(-0.8, 0.2, 0.4).normalize();
+    double rim = std::pow(std::max(0.0, d.dot(rim_dir)), 8.0) * ENV_RIM;
+    // 全体の優しいグラデーション背景（色を濁らせないよう、ほぼ無彩色に）
+    double t = 0.5 * (d.y + 1.0);
+    Vec3 sky = Vec3(0.96, 0.95, 0.98) * t + Vec3(0.70, 0.68, 0.74) * (1.0 - t);
+    return sky * ENV_SKY + Vec3(1.0, 0.96, 0.90) * key + Vec3(0.85, 0.90, 1.0) * rim;
+}
+
+// モンテカルロ・パストレーシング本体
+Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, int max_depth) {
+    Vec3 throughput(1.0);
+    Vec3 radiance(0.0);
+
+    for (int depth = 0; depth < max_depth; ++depth) {
+        HitRecord rec;
+        if (!bvh.hit(r, rec)) {
+            radiance = radiance + throughput * sample_environment(r.d);
+            break;
+        }
+
+        const Material& mat = mats[rec.mat_id];
+        Vec3 unit_d = r.d.normalize();
+        bool front_face = unit_d.dot(rec.geo_normal) < 0;
+        Vec3 n  = front_face ? rec.normal : -rec.normal;
+        Vec3 gn = front_face ? rec.geo_normal : -rec.geo_normal;
+
+        // 1. ガラス・宝石の屈折（スネルの法則 + フレネル反射）
+        if (mat.transmission > 0.0 && rng.next() < mat.transmission) {
+            double ratio = front_face ? (1.0 / mat.ior) : mat.ior;
+            double cos_theta = std::min((-unit_d).dot(n), 1.0);
+            double sin_theta = std::sqrt(std::max(0.0, 1.0 - cos_theta * cos_theta));
+            Vec3 next_dir;
+            bool reflected = false;
+            if (ratio * sin_theta > 1.0 || schlick(cos_theta, ratio) > rng.next()
+                || !refract(unit_d, n, ratio, next_dir)) {
+                next_dir = reflect(unit_d, n);
+                reflected = true;
+            }
+            next_dir = (next_dir + rng.in_unit_sphere() * (mat.roughness * 0.2)).normalize();
+            // 色が付くのは中に入るときだけ（出るときにも掛けると濃く濁る）
+            if (!reflected && front_face) throughput = throughput * mat.color;
+            Vec3 offset = (next_dir.dot(gn) > 0 ? gn : -gn) * 1e-4;
+            r = {rec.pos + offset, next_dir};
+        }
+        // 2. 金属反射（金のビーズ鎖など）
+        else if (mat.metallic > rng.next()) {
+            Vec3 reflected = reflect(unit_d, n);
+            Vec3 next_dir = (reflected + rng.in_unit_sphere() * mat.roughness).normalize();
+            if (next_dir.dot(gn) <= 0) break;
+            throughput = throughput * mat.color;
+            r = {rec.pos + gn * 1e-4, next_dir};
+        }
+        // 3. 拡散反射（ランバートBRDF + クリアコート風スペキュラ）
+        else {
+            double fresnel = schlick(std::max(0.0, (-unit_d).dot(n)), 1.45);
+            if (rng.next() < fresnel * mat.clearcoat) {
+                // ツヤ成分：白いハイライト（色は掛けない）
+                Vec3 next_dir = (reflect(unit_d, n) + rng.in_unit_sphere() * (mat.roughness * 0.5)).normalize();
+                if (next_dir.dot(gn) <= 0) break;
+                r = {rec.pos + gn * 1e-4, next_dir};
+            } else {
+                Vec3 next_dir = (n + rng.in_unit_sphere().normalize()).normalize();
+                if (next_dir.dot(gn) <= 0) next_dir = gn;
+                throughput = throughput * mat.color;
+                r = {rec.pos + gn * 1e-4, next_dir};
+            }
+        }
+
+        // ロシアンルーレット打ち切り
+        if (depth > 3) {
+            double p = std::min(0.95, std::max({throughput.x, throughput.y, throughput.z}));
+            if (rng.next() > p) break;
+            throughput = throughput / p;
+        }
+    }
+    return radiance;
+}
+
+// ACES Filmic（Narkowicz 近似）トーンマッピング
+double aces(double x) {
+    const double a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
+    return std::clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
+}
+
+int main(int argc, char** argv) {
+    // 使い方: ./render [SPP] [幅] [高さ]   例: ./render 256 800 1200
+    int SPP = argc > 1 ? std::atoi(argv[1]) : 128;
+    int W   = argc > 2 ? std::atoi(argv[2]) : 800;
+    int H   = argc > 3 ? std::atoi(argv[3]) : 1200;
+
+    tinyobj::ObjReaderConfig reader_config;
+    reader_config.mtl_search_path = "./";
+    tinyobj::ObjReader reader;
+
+    if (!reader.ParseFromFile("murasame_kamikazari.obj", reader_config)) {
+        std::cerr << "OBJ読み込みエラー: " << reader.Error() << std::endl;
+        return 1;
+    }
+
+    const auto& attrib = reader.GetAttrib();
+    const auto& shapes = reader.GetShapes();
+    const auto& obj_mats = reader.GetMaterials();
+
+    // マテリアル名に応じて色と物理パラメータを割り当て
+    // （MTL の Kd が灰色のままでも、ここで参考画像に近い色になる）
+    std::vector<Material> mats;
+    for (const auto& m : obj_mats) {
+        Material mat;
+        const std::string& name = m.name;
+        auto has = [&](const char* s) { return name.find(s) != std::string::npos; };
+
+        if (has("Gold")) {
+            // 金ビーズ：金属は color がそのまま反射色になる
+            mat.color = Vec3(1.00, 0.66, 0.22);
+            mat.metallic = 1.0; mat.roughness = 0.18;
+        } else if (has("Gem")) {
+            // ピンクの宝石（透過）
+            mat.color = srgb(245, 150, 200);
+            mat.transmission = 0.92; mat.roughness = 0.03; mat.ior = 1.65;
+        } else if (has("Butterfly_Purple")) {
+            // 蝶の本体：濃い紫のエナメル（不透明）
+            mat.color = srgb(52, 28, 92);
+            mat.roughness = 0.12; mat.clearcoat = 0.8;
+        } else if (has("Butterfly_Pink")) {
+            // 蝶の模様：明るい赤紫
+            mat.color = srgb(190, 80, 165);
+            mat.roughness = 0.15; mat.clearcoat = 0.8;
+        } else if (has("Bell")) {
+            // 鈴：紫
+            mat.color = srgb(58, 32, 100);
+            mat.roughness = 0.15; mat.clearcoat = 0.8;
+        } else if (has("Ribbon")) {
+            // リボン：ワインレッド〜マゼンタ（布っぽく少しマット）
+            mat.color = srgb(125, 25, 72);
+            mat.roughness = 0.5; mat.clearcoat = 0.3;
+        } else {
+            mat.color = {m.diffuse[0], m.diffuse[1], m.diffuse[2]};
+            mat.roughness = 0.45;
+        }
+        std::cout << "Material: " << name << std::endl;
+        mats.push_back(mat);
+    }
+    if (mats.empty()) mats.push_back(Material{});
+
+    std::vector<Triangle> tris;
+    AABB scene_box;
+    for (const auto& shape : shapes) {
+        size_t index_offset = 0;
+        // 蝶の模様メッシュが本体の内側に埋まっているので、厚み方向に少し膨らませて表面に出す
+        // （Blender 側で模様を本体より厚くすれば不要）
+        double thick = (shape.name.find("Butterfly_Pattern") != std::string::npos) ? PATTERN_THICKEN : 1.0;
+        for (size_t f = 0; f < shape.mesh.num_face_vertices.size(); f++) {
+            int fv = shape.mesh.num_face_vertices[f];
+            if (fv != 3) { index_offset += fv; continue; }  // 三角形以外はスキップ
+            Triangle tri;
+            Vec3* vs[3] = {&tri.v0, &tri.v1, &tri.v2};
+            Vec3* ns[3] = {&tri.n0, &tri.n1, &tri.n2};
+            for (int v = 0; v < 3; v++) {
+                tinyobj::index_t idx = shape.mesh.indices[index_offset + v];
+                *vs[v] = orient({
+                    attrib.vertices[3 * idx.vertex_index + 0],
+                    attrib.vertices[3 * idx.vertex_index + 1] * thick,
+                    attrib.vertices[3 * idx.vertex_index + 2]
+                });
+                scene_box.expand(*vs[v]);
+                if (idx.normal_index >= 0) {
+                    *ns[v] = orient({
+                        attrib.normals[3 * idx.normal_index + 0],
+                        attrib.normals[3 * idx.normal_index + 1],
+                        attrib.normals[3 * idx.normal_index + 2]
+                    });
+                }
+            }
+            if (tri.n0.length() == 0 || tri.n1.length() == 0 || tri.n2.length() == 0) {
+                Vec3 fn = (tri.v1 - tri.v0).cross(tri.v2 - tri.v0).normalize();
+                tri.n0 = tri.n1 = tri.n2 = fn;
+            }
+            int mid = shape.mesh.material_ids[f];
+            tri.mat_id = (mid >= 0 && mid < (int)mats.size()) ? mid : 0;
+            tris.push_back(tri);
+            index_offset += 3;
+        }
+    }
+
+    std::cout << "Loaded triangles: " << tris.size() << std::endl;
+    BVH bvh;
+    bvh.build(std::move(tris));
+
+    // モデル全体のバウンディングボックスからカメラ位置を自動設定
+    Vec3 center = (scene_box.bmin + scene_box.bmax) * 0.5;
+    Vec3 size = scene_box.bmax - scene_box.bmin;
+    double dist = std::max(size.x, size.y) * 1.45;
+    Vec3 cam_pos = center + Vec3(dist * 0.15, dist * 0.05, dist);
+    Vec3 forward = (center - cam_pos).normalize();
+    Vec3 right = forward.cross(Vec3(0, 1, 0)).normalize();
+    Vec3 up = right.cross(forward).normalize();
+
+    std::vector<unsigned char> img((size_t)W * H * 3);
+
+    double fov = 40.0 * PI / 180.0;
+    double half_h = std::tan(fov * 0.5);
+    double half_w = half_h * ((double)W / H);
+
+    std::cout << "Rendering " << W << "x" << H << " (" << SPP << " spp) with "
+              << omp_get_max_threads() << " threads..." << std::endl;
+
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int y = 0; y < H; ++y) {
+        RNG rng(1337 + (uint64_t)y * 9973);
+        for (int x = 0; x < W; ++x) {
+            Vec3 col(0);
+            for (int s = 0; s < SPP; ++s) {
+                double u = ((x + rng.next()) / W * 2.0 - 1.0) * half_w;
+                double v = ((1.0 - (y + rng.next()) / H) * 2.0 - 1.0) * half_h;
+                Vec3 dir = (forward + right * u + up * v).normalize();
+                Vec3 c = trace({cam_pos, dir}, bvh, mats, rng, 10);
+                // ホタル（極端に明るい点）を抑える
+                double m = std::max({c.x, c.y, c.z});
+                if (m > 20.0) c = c * (20.0 / m);
+                col = col + c;
+            }
+            col = col / (double)SPP * EXPOSURE;
+
+            // 彩度補正
+            double lum = 0.2126 * col.x + 0.7152 * col.y + 0.0722 * col.z;
+            col = Vec3(lum) + (col - Vec3(lum)) * SATURATION;
+            col = {std::max(0.0, col.x), std::max(0.0, col.y), std::max(0.0, col.z)};
+
+            // ACES トーンマッピング + ガンマ補正 (2.2)
+            auto tonemap = [](double c) { return std::pow(aces(c), 1.0 / 2.2); };
+            size_t idx = ((size_t)y * W + x) * 3;
+            img[idx + 0] = (unsigned char)(tonemap(col.x) * 255.99);
+            img[idx + 1] = (unsigned char)(tonemap(col.y) * 255.99);
+            img[idx + 2] = (unsigned char)(tonemap(col.z) * 255.99);
+        }
+    }
+
+    stbi_write_png("render_output.png", W, H, 3, img.data(), W * 3);
+    std::cout << "Saved render_output.png!" << std::endl;
+    return 0;
+}
