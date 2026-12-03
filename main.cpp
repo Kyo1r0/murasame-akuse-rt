@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <ctime>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -227,7 +228,17 @@ constexpr double SATURATION   = 1.10;  // 彩度（1.0 で無補正）
 // このOBJは「-Z が上・+Y が正面」で書き出されているので Y-up に回転する
 // （Blender 書き出し時に Forward/Up を直した場合は false に）
 constexpr bool   FIX_ORIENTATION = true;
-constexpr double PATTERN_THICKEN = 1.45;  // 蝶の模様を本体から浮かせる倍率
+constexpr double PATTERN_THICKEN = 1.0;   // 蝶の模様を本体から浮かせる倍率（Blender側で手前に出したので 1.0 でOK）
+// ===== アイコンモード（./raytracer SPP 幅 高さ icon で有効） =====
+constexpr double ICON_YAW_DEG   = 18.0;   // 左右の振り（＋で右から見る）
+constexpr double ICON_PITCH_DEG = 10.0;   // 上下の振り（＋で少し上から）
+constexpr double ICON_ROLL_DEG  = -8.0;   // 画面内の傾き（0でまっすぐ）
+constexpr double ICON_MARGIN    = 1.45;   // 余白（SNSは丸く切り抜かれるので 1.3〜1.5）
+constexpr double ICON_FOV_DEG   = 30.0;   // 画角（狭いほど望遠で歪みが少ない）
+constexpr double ICON_SHIFT_Y   = -0.05;   // 構図の上下（＋で蝶が下がる、−で上がる）
+constexpr bool   ICON_FRAME_BUTTERFLY = true;  // true=蝶を大きく / false=鎖の先まで全部
+constexpr int    ICON_BG[3] = {204, 230, 199}; // 背景色 sRGB（ムラサメの髪っぽい淡い緑）
+
 inline Vec3 orient(const Vec3& p) {
     return FIX_ORIENTATION ? Vec3(p.x, -p.z, p.y) : p;
 }
@@ -324,10 +335,13 @@ double aces(double x) {
 }
 
 int main(int argc, char** argv) {
-    // 使い方: ./render [SPP] [幅] [高さ]   例: ./render 256 800 1200
+    // 使い方: ./render [SPP] [幅] [高さ] [icon]
+    //   例: ./render 256 800 1200        … 従来どおり全体（日時-murasame.png）
+    //       ./render 512 1024 1024 icon  … SNSアイコン（日時-murasame-icon.png）
     int SPP = argc > 1 ? std::atoi(argv[1]) : 128;
     int W   = argc > 2 ? std::atoi(argv[2]) : 800;
     int H   = argc > 3 ? std::atoi(argv[3]) : 1200;
+    bool ICON = argc > 4 && std::string(argv[4]) == "icon";
 
     tinyobj::ObjReaderConfig reader_config;
     reader_config.mtl_search_path = "./";
@@ -385,7 +399,9 @@ int main(int argc, char** argv) {
 
     std::vector<Triangle> tris;
     AABB scene_box;
+    AABB butterfly_box;   // 蝶本体だけの範囲（アイコンの構図用）
     for (const auto& shape : shapes) {
+        bool is_butterfly = shape.name.find("Butterfly") != std::string::npos;
         size_t index_offset = 0;
         // 蝶の模様メッシュが本体の内側に埋まっているので、厚み方向に少し膨らませて表面に出す
         // （Blender 側で模様を本体より厚くすれば不要）
@@ -404,6 +420,7 @@ int main(int argc, char** argv) {
                     attrib.vertices[3 * idx.vertex_index + 2]
                 });
                 scene_box.expand(*vs[v]);
+                if (is_butterfly) butterfly_box.expand(*vs[v]);
                 if (idx.normal_index >= 0) {
                     *ns[v] = orient({
                         attrib.normals[3 * idx.normal_index + 0],
@@ -442,6 +459,32 @@ int main(int argc, char** argv) {
     double half_h = std::tan(fov * 0.5);
     double half_w = half_h * ((double)W / H);
 
+    if (ICON) {
+        // 構図の対象（蝶だけ or 全体）を画面に収まる距離から、指定の角度で見る
+        const AABB& fb = (ICON_FRAME_BUTTERFLY && butterfly_box.bmin.x < INF) ? butterfly_box : scene_box;
+        Vec3 c = (fb.bmin + fb.bmax) * 0.5;
+        Vec3 sz = fb.bmax - fb.bmin;
+        c.y += sz.y * ICON_SHIFT_Y;   // 構図の上下位置の微調整
+        double radius = std::max(sz.x, sz.y) * 0.5 * ICON_MARGIN;
+
+        fov = ICON_FOV_DEG * PI / 180.0;
+        half_h = std::tan(fov * 0.5);
+        half_w = half_h * ((double)W / H);
+        double d = radius / std::min(half_w, half_h);
+
+        double yaw = ICON_YAW_DEG * PI / 180.0, pitch = ICON_PITCH_DEG * PI / 180.0;
+        Vec3 view_dir(std::sin(yaw) * std::cos(pitch), std::sin(pitch), std::cos(yaw) * std::cos(pitch));
+        cam_pos = c + view_dir * d;
+        forward = (c - cam_pos).normalize();
+        right = forward.cross(Vec3(0, 1, 0)).normalize();
+        up = right.cross(forward).normalize();
+        // 画面内の傾き（forward 軸まわりに right/up を回す）
+        double roll = ICON_ROLL_DEG * PI / 180.0;
+        Vec3 r2 = right * std::cos(roll) + up * std::sin(roll);
+        Vec3 u2 = up * std::cos(roll) - right * std::sin(roll);
+        right = r2; up = u2;
+    }
+
     std::cout << "Rendering " << W << "x" << H << " (" << SPP << " spp) with "
               << omp_get_max_threads() << " threads..." << std::endl;
 
@@ -450,17 +493,24 @@ int main(int argc, char** argv) {
         RNG rng(1337 + (uint64_t)y * 9973);
         for (int x = 0; x < W; ++x) {
             Vec3 col(0);
+            int hits = 0;   // カメラから直接モデルに当たったサンプル数（背景との境界のアンチエイリアス用）
             for (int s = 0; s < SPP; ++s) {
                 double u = ((x + rng.next()) / W * 2.0 - 1.0) * half_w;
                 double v = ((1.0 - (y + rng.next()) / H) * 2.0 - 1.0) * half_h;
                 Vec3 dir = (forward + right * u + up * v).normalize();
+                if (ICON) {
+                    HitRecord probe;
+                    if (!bvh.hit({cam_pos, dir}, probe)) continue;  // 背景は後で単色で塗る
+                    ++hits;
+                }
                 Vec3 c = trace({cam_pos, dir}, bvh, mats, rng, 10);
                 // ホタル（極端に明るい点）を抑える
                 double m = std::max({c.x, c.y, c.z});
                 if (m > 20.0) c = c * (20.0 / m);
                 col = col + c;
             }
-            col = col / (double)SPP * EXPOSURE;
+            int n = ICON ? std::max(hits, 1) : SPP;
+            col = col / (double)n * EXPOSURE;
 
             // 彩度補正
             double lum = 0.2126 * col.x + 0.7152 * col.y + 0.0722 * col.z;
@@ -470,13 +520,26 @@ int main(int argc, char** argv) {
             // ACES トーンマッピング + ガンマ補正 (2.2)
             auto tonemap = [](double c) { return std::pow(aces(c), 1.0 / 2.2); };
             size_t idx = ((size_t)y * W + x) * 3;
-            img[idx + 0] = (unsigned char)(tonemap(col.x) * 255.99);
-            img[idx + 1] = (unsigned char)(tonemap(col.y) * 255.99);
-            img[idx + 2] = (unsigned char)(tonemap(col.z) * 255.99);
+            Vec3 out(tonemap(col.x), tonemap(col.y), tonemap(col.z));
+            if (ICON) {
+                // 背景色は補正をかけずそのまま出す。モデルとの境界は当たった割合で混ぜる
+                double a = (double)hits / SPP;
+                Vec3 bg(ICON_BG[0] / 255.0, ICON_BG[1] / 255.0, ICON_BG[2] / 255.0);
+                out = out * a + bg * (1.0 - a);
+            }
+            img[idx + 0] = (unsigned char)(std::clamp(out.x, 0.0, 1.0) * 255.99);
+            img[idx + 1] = (unsigned char)(std::clamp(out.y, 0.0, 1.0) * 255.99);
+            img[idx + 2] = (unsigned char)(std::clamp(out.z, 0.0, 1.0) * 255.99);
         }
     }
 
-    stbi_write_png("render_output.png", W, H, 3, img.data(), W * 3);
-    std::cout << "Saved render_output.png!" << std::endl;
+    // 出力ファイル名：実行日時-murasame.png（例: 2026-12-03-142130-murasame.png）
+    // アイコンモードは 2026-12-03-142130-murasame-icon.png
+    std::time_t now = std::time(nullptr);
+    char stamp[32];
+    std::strftime(stamp, sizeof(stamp), "%Y-%m-%d-%H%M%S", std::localtime(&now));
+    std::string out_name = std::string(stamp) + (ICON ? "-murasame-icon.png" : "-murasame.png");
+    stbi_write_png(out_name.c_str(), W, H, 3, img.data(), W * 3);
+    std::cout << "Saved " << out_name << "!" << std::endl;
     return 0;
 }
