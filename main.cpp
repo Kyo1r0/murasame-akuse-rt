@@ -52,6 +52,8 @@ struct Triangle {
     Vec3 v0, v1, v2;
     Vec3 n0, n1, n2;
     int mat_id;
+    int group = 0;   // 1 = 蝶の板（イラスト風の帯ハイライトを描く）
+    int obj = 0;     // 輪郭線用のオブジェクト番号（蝶のピンクと紫は同じ番号）
     Vec3 centroid() const { return (v0 + v1 + v2) / 3.0; }
 };
 
@@ -80,6 +82,8 @@ struct HitRecord {
     double t = INF;
     Vec3 pos, normal, geo_normal;
     int mat_id = 0;
+    int group = 0;
+    int obj = -1;
 };
 
 // Möller–Trumbore 法による高速レイ・三角形交差判定
@@ -107,6 +111,8 @@ bool intersect_triangle(const Ray& r, const Triangle& tri, double t_max, HitReco
         if (sn.dot(rec.geo_normal) < 0) sn = -sn;
         rec.normal = sn;
         rec.mat_id = tri.mat_id;
+        rec.group = tri.group;
+        rec.obj = tri.obj;
         return true;
     }
     return false;
@@ -225,6 +231,30 @@ constexpr double ENV_KEY      = 6.5;   // キーライトの強さ
 constexpr double ENV_RIM      = 2.2;   // リムライトの強さ
 constexpr double EXPOSURE     = 1.25;  // 露出
 constexpr double SATURATION   = 1.10;  // 彩度（1.0 で無補正）
+// ===== イラスト風の見た目 =====
+constexpr bool   ILLUST        = true;   // false で従来の写実寄りの計算
+constexpr double TOON_SOFT     = 0.06;   // 明暗の境目のぼかし幅（小さいほどパキッと2段階）
+constexpr double SHADOW_LEVEL  = 0.0;    // 陰の側に残すキーライトの割合（0〜1）
+constexpr double HL_SIZE_DEG   = 7.0;    // ハイライトの大きさ（角度）
+constexpr double HL_SOFT_DEG   = 1.2;    // ハイライトの縁のぼかし
+constexpr double HL_STRENGTH   = 1.6;    // ハイライトの明るさ
+const Vec3 KEY_DIR = Vec3(0.6, 0.7, 0.8).normalize();   // キーライトの向き（右上手前から）
+const Vec3 RIM_DIR = Vec3(-0.8, 0.2, 0.4).normalize();  // リムライトの向き（左から）
+// 蝶の板のハイライト：羽を斜めに横切る白い帯（イラストでよくある描き方）
+constexpr double BAND_ANGLE_DEG = 28.0;   // 帯の傾き（蝶の横方向から反時計回り）
+constexpr double BAND_OFFSET    = 0.28;   // 帯の位置（蝶の中心から上へ、蝶の半分の大きさに対する割合）
+constexpr double BAND_WIDTH     = 0.06;   // 帯の太さ（同上）
+constexpr double BAND_SOFT      = 0.025;  // 帯の縁のぼかし
+constexpr double BAND_STRENGTH  = 0.40;   // 帯の明るさ
+// 輪郭線
+constexpr bool   OUTLINE        = true;
+constexpr int    OUTLINE_RGB[3] = {48, 22, 64};   // 線の色（濃い紫）sRGB
+constexpr double OUTLINE_WIDTH  = 1.0 / 450.0;    // 線の太さ（画像の幅に対する割合）
+constexpr double OUTLINE_DEPTH  = 0.04;           // 奥行きがこの割合以上ずれたら線を引く（重なった部品の境目）
+// 蝶の板の平面（main で三角形から計算する）
+Vec3 BF_C, BF_N, BF_U, BF_V;
+double BF_HALF = 1.0;
+
 // このOBJは「-Z が上・+Y が正面」で書き出されているので Y-up に回転する
 // （Blender 書き出し時に Forward/Up を直した場合は false に）
 constexpr bool   FIX_ORIENTATION = true;
@@ -260,14 +290,13 @@ inline Vec3 orient(const Vec3& p) {
 }
 
 // スタジオ風HDRI環境の簡易プロシージャル光源（ハイライトが綺麗に映える）
-Vec3 sample_environment(const Vec3& dir) {
+// with_lights=false のときは空のグラデーションだけ返す（ライトは直接計算するので二重に数えない）
+Vec3 sample_environment(const Vec3& dir, bool with_lights = true) {
     Vec3 d = dir.normalize();
     // 右上からの強いキーライト（金のビーズと蝶のベベルにハイライトを作る）
-    Vec3 key_dir = Vec3(0.6, 0.7, 0.8).normalize();
-    double key = std::pow(std::max(0.0, d.dot(key_dir)), 24.0) * ENV_KEY;
+    double key = with_lights ? std::pow(std::max(0.0, d.dot(KEY_DIR)), 24.0) * ENV_KEY : 0.0;
     // 左側からの柔らかいリムライト
-    Vec3 rim_dir = Vec3(-0.8, 0.2, 0.4).normalize();
-    double rim = std::pow(std::max(0.0, d.dot(rim_dir)), 8.0) * ENV_RIM;
+    double rim = with_lights ? std::pow(std::max(0.0, d.dot(RIM_DIR)), 8.0) * ENV_RIM : 0.0;
     // 全体の優しいグラデーション背景（色を濁らせないよう、ほぼ無彩色に）
     double t = 0.5 * (d.y + 1.0);
     Vec3 sky = Vec3(0.96, 0.95, 0.98) * t + Vec3(0.70, 0.68, 0.74) * (1.0 - t);
@@ -275,14 +304,27 @@ Vec3 sample_environment(const Vec3& dir) {
 }
 
 // モンテカルロ・パストレーシング本体
+double smoothstep(double e0, double e1, double x) {
+    double t = std::clamp((x - e0) / (e1 - e0), 0.0, 1.0);
+    return t * t * (3.0 - 2.0 * t);
+}
+
+// 光源の方向に何もなければ true（影の判定）
+bool visible(const BVH& bvh, const Vec3& p, const Vec3& dir) {
+    HitRecord tmp;
+    return !bvh.hit({p, dir}, tmp);
+}
+
 Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, int max_depth) {
     Vec3 throughput(1.0);
     Vec3 radiance(0.0);
+    bool specular_path = true;   // カメラから直接 or 鏡面反射で来た光線か
 
     for (int depth = 0; depth < max_depth; ++depth) {
         HitRecord rec;
         if (!bvh.hit(r, rec)) {
-            radiance = radiance + throughput * sample_environment(r.d);
+            // 拡散反射のあとはライトを直接計算済みなので、空だけを足す（粒の原因だった二重カウントを防ぐ）
+            radiance = radiance + throughput * sample_environment(r.d, specular_path);
             break;
         }
 
@@ -291,6 +333,31 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
         bool front_face = unit_d.dot(rec.geo_normal) < 0;
         Vec3 n  = front_face ? rec.normal : -rec.normal;
         Vec3 gn = front_face ? rec.geo_normal : -rec.geo_normal;
+        Vec3 p_off = rec.pos + gn * 1e-4;
+
+        // 蝶の板：斜めの白い帯（表側だけ）
+        if (ILLUST && depth == 0 && rec.group == 1 && n.dot(BF_N) > 0.0) {
+            Vec3 q = rec.pos - BF_C;
+            double u = q.dot(BF_U) / BF_HALF, v = q.dot(BF_V) / BF_HALF;
+            double a = BAND_ANGLE_DEG * PI / 180.0;
+            double along  =  u * std::cos(a) + v * std::sin(a);
+            double across = -u * std::sin(a) + v * std::cos(a) - BAND_OFFSET;
+            double band = 1.0 - smoothstep(BAND_WIDTH - BAND_SOFT, BAND_WIDTH + BAND_SOFT, std::abs(across));
+            band *= 1.0 - smoothstep(0.75, 1.0, std::abs(along));     // 帯の両端は細く消える
+            radiance = radiance + throughput * Vec3(1.0) * (band * BAND_STRENGTH * mat.clearcoat);
+        }
+        // 丸い面（ビーズ・鈴）：縁のはっきりした白い点を、カメラから最初に当たった面にだけ描く
+        if (ILLUST && depth == 0 && rec.group == 0 && mat.transmission == 0.0 && (mat.clearcoat > 0.0 || mat.metallic > 0.0)) {
+            Vec3 h = (KEY_DIR - unit_d).normalize();
+            double c = n.dot(h);
+            double hl = smoothstep(std::cos((HL_SIZE_DEG + HL_SOFT_DEG) * PI / 180.0),
+                                   std::cos((HL_SIZE_DEG - HL_SOFT_DEG) * PI / 180.0), c);
+            if (hl > 0.0 && n.dot(KEY_DIR) > 0.0 && visible(bvh, p_off, KEY_DIR)) {
+                double k = HL_STRENGTH * (mat.metallic > 0.0 ? 1.0 : mat.clearcoat);
+                Vec3 tint = mat.metallic > 0.0 ? (mat.color + Vec3(1.0)) * 0.5 : Vec3(1.0);
+                radiance = radiance + throughput * tint * (hl * k);
+            }
+        }
 
         // 1. ガラス・宝石の屈折（スネルの法則 + フレネル反射）
         if (mat.transmission > 0.0 && rng.next() < mat.transmission) {
@@ -309,6 +376,7 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
             if (!reflected && front_face) throughput = throughput * mat.color;
             Vec3 offset = (next_dir.dot(gn) > 0 ? gn : -gn) * 1e-4;
             r = {rec.pos + offset, next_dir};
+            specular_path = true;
         }
         // 2. 金属反射（金のビーズ鎖など）
         else if (mat.metallic > rng.next()) {
@@ -317,20 +385,45 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
             if (next_dir.dot(gn) <= 0) break;
             throughput = throughput * mat.color;
             r = {rec.pos + gn * 1e-4, next_dir};
+            specular_path = true;
         }
         // 3. 拡散反射（ランバートBRDF + クリアコート風スペキュラ）
         else {
             double fresnel = schlick(std::max(0.0, (-unit_d).dot(n)), 1.45);
-            if (rng.next() < fresnel * mat.clearcoat) {
-                // ツヤ成分：白いハイライト（色は掛けない）
+            // イラスト風ではツヤは直接描いたハイライトで表すので、確率的な映り込みはしない
+            if (!ILLUST && rng.next() < fresnel * mat.clearcoat) {
+                // ツヤ成分：白い映り込み（色は掛けない）
                 Vec3 next_dir = (reflect(unit_d, n) + rng.in_unit_sphere() * (mat.roughness * 0.5)).normalize();
                 if (next_dir.dot(gn) <= 0) break;
                 r = {rec.pos + gn * 1e-4, next_dir};
+                // イラスト風ではハイライトを直接描くので、ツヤの映り込みには空だけを映す（白い粒の原因を断つ）
+                specular_path = !ILLUST;
             } else {
+                // ライトを直接計算する（キー：イラスト風に明暗2段階、リム：やわらかく）
+                // 光の強さは、以前の「空のライト」と同じ明るさになるように換算している
+                double ndk = n.dot(KEY_DIR);
+                double key = ILLUST ? SHADOW_LEVEL + (1.0 - SHADOW_LEVEL) * smoothstep(0.0, TOON_SOFT, ndk)
+                                    : std::max(0.0, ndk);
+                if (key > 0.0 && ndk > -TOON_SOFT && !visible(bvh, p_off, KEY_DIR)) key *= SHADOW_LEVEL;
+                double ndr = n.dot(RIM_DIR);
+                double rim = (ndr > 0.0 && visible(bvh, p_off, RIM_DIR)) ? ndr : 0.0;
+                Vec3 direct = Vec3(1.0, 0.96, 0.90) * (ENV_KEY * 2.0 / 25.0 * key)
+                            + Vec3(0.85, 0.90, 1.0) * (ENV_RIM * 2.0 / 9.0 * rim);
+                if (ILLUST) {
+                    // 空からの環境光も直接計算して、ここで打ち切る（面どうしの照り返しは省く）
+                    //   → 色がべったり・ノイズがほぼ出ない・速い
+                    double t = 0.5 * (n.y + 1.0);
+                    Vec3 sky = (Vec3(0.96, 0.95, 0.98) * t + Vec3(0.70, 0.68, 0.74) * (1.0 - t)) * ENV_SKY;
+                    radiance = radiance + throughput * mat.color * (direct + sky);
+                    break;
+                }
+                radiance = radiance + throughput * mat.color * direct;
+
                 Vec3 next_dir = (n + rng.in_unit_sphere().normalize()).normalize();
                 if (next_dir.dot(gn) <= 0) next_dir = gn;
                 throughput = throughput * mat.color;
                 r = {rec.pos + gn * 1e-4, next_dir};
+                specular_path = false;
             }
         }
 
@@ -416,8 +509,11 @@ int main(int argc, char** argv) {
     std::vector<Triangle> tris;
     AABB scene_box;
     AABB butterfly_box;   // 蝶本体だけの範囲（アイコンの構図用）
+    int shape_index = 0;
     for (const auto& shape : shapes) {
         bool is_butterfly = shape.name.find("Butterfly") != std::string::npos;
+        int obj_id = is_butterfly ? 1 : 2 + shape_index;
+        ++shape_index;
         size_t index_offset = 0;
         // 蝶の模様メッシュが本体の内側に埋まっているので、厚み方向に少し膨らませて表面に出す
         // （Blender 側で模様を本体より厚くすれば不要）
@@ -451,12 +547,38 @@ int main(int argc, char** argv) {
             }
             int mid = shape.mesh.material_ids[f];
             tri.mat_id = (mid >= 0 && mid < (int)mats.size()) ? mid : 0;
+            tri.group = is_butterfly ? 1 : 0;
+            tri.obj = obj_id;
             tris.push_back(tri);
             index_offset += 3;
         }
     }
 
     std::cout << "Loaded triangles: " << tris.size() << std::endl;
+    // 蝶の板の平面（中心・法線・面内の向き）を三角形から求める（帯ハイライト用）
+    {
+        Vec3 nsum(0), csum(0);
+        double asum = 0;
+        for (const auto& t : tris) {
+            if (t.group != 1) continue;
+            Vec3 c = (t.v1 - t.v0).cross(t.v2 - t.v0);
+            double area = c.length() * 0.5;
+            if (area <= 0) continue;
+            Vec3 fn = c / (2.0 * area);
+            if (fn.z < 0) fn = -fn;            // 表（手前）向きにそろえる
+            nsum = nsum + fn * area;
+            csum = csum + t.centroid() * area;
+            asum += area;
+        }
+        if (asum > 0) {
+            BF_N = nsum.normalize();
+            BF_C = csum / asum;
+            BF_V = (Vec3(0, 1, 0) - BF_N * BF_N.y).normalize();
+            BF_U = BF_V.cross(BF_N).normalize();
+            Vec3 sz = butterfly_box.bmax - butterfly_box.bmin;
+            BF_HALF = std::max(sz.x, sz.y) * 0.5;
+        }
+    }
     BVH bvh;
     bvh.build(std::move(tris));
 
@@ -533,6 +655,70 @@ int main(int argc, char** argv) {
             img[idx + 0] = (unsigned char)(std::clamp(out.x, 0.0, 1.0) * 255.99);
             img[idx + 1] = (unsigned char)(std::clamp(out.y, 0.0, 1.0) * 255.99);
             img[idx + 2] = (unsigned char)(std::clamp(out.z, 0.0, 1.0) * 255.99);
+        }
+    }
+
+    // ---- 輪郭線（イラスト風）：オブジェクトが変わる所と、奥行きが大きく飛ぶ所に、手前側に線を引く ----
+    if (OUTLINE) {
+        std::vector<int> ids((size_t)W * H, -1);
+        std::vector<double> depth((size_t)W * H, INF);
+        #pragma omp parallel for schedule(dynamic, 4)
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                double u = ((x + 0.5) / W * 2.0 - 1.0) * half_w;
+                double v = ((1.0 - (y + 0.5) / H) * 2.0 - 1.0) * half_h;
+                Vec3 dir = (forward + right * u + up * v).normalize();
+                HitRecord rec;
+                if (bvh.hit({cam_pos, dir}, rec)) {
+                    ids[(size_t)y * W + x] = rec.obj;
+                    depth[(size_t)y * W + x] = rec.t;
+                }
+            }
+        }
+        int rad = std::max(1, (int)std::lround(W * OUTLINE_WIDTH));
+        std::vector<float> line((size_t)W * H, 0.0f);
+        #pragma omp parallel for schedule(dynamic, 4)
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                size_t i = (size_t)y * W + x;
+                int id0 = ids[i];
+                if (id0 < 0) continue;                 // 背景には線を引かない
+                double d0 = depth[i];
+                bool edge = false;
+                for (int dy = -rad; dy <= rad && !edge; ++dy) {
+                    for (int dx = -rad; dx <= rad && !edge; ++dx) {
+                        if (dx * dx + dy * dy > rad * rad) continue;
+                        int xx = x + dx, yy = y + dy;
+                        if (xx < 0 || yy < 0 || xx >= W || yy >= H) continue;
+                        size_t j = (size_t)yy * W + xx;
+                        bool farther = depth[j] > d0;    // 隣が奥（または背景）なら、こちらが手前
+                        if (ids[j] != id0 && farther) edge = true;
+                        else if (ids[j] == id0 && depth[j] - d0 > OUTLINE_DEPTH * d0) edge = true;
+                    }
+                }
+                line[i] = edge ? 1.0f : 0.0f;
+            }
+        }
+        // 線のふちを少しぼかしてから重ねる（ギザギザ防止）
+        Vec3 lc(OUTLINE_RGB[0] / 255.0, OUTLINE_RGB[1] / 255.0, OUTLINE_RGB[2] / 255.0);
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                double a = 0, wsum = 0;
+                for (int dy = -1; dy <= 1; ++dy)
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        int xx = std::clamp(x + dx, 0, W - 1), yy = std::clamp(y + dy, 0, H - 1);
+                        double w = (dx == 0 && dy == 0) ? 4.0 : (dx == 0 || dy == 0 ? 2.0 : 1.0);
+                        a += line[(size_t)yy * W + xx] * w;
+                        wsum += w;
+                    }
+                a /= wsum;
+                if (a <= 0) continue;
+                size_t idx = ((size_t)y * W + x) * 3;
+                for (int c = 0; c < 3; ++c) {
+                    double base = img[idx + c] / 255.0;
+                    img[idx + c] = (unsigned char)(std::clamp(base * (1 - a) + lc[c] * a, 0.0, 1.0) * 255.99);
+                }
+            }
         }
     }
 
