@@ -121,7 +121,7 @@ bool intersect_triangle(const Ray& r, const Triangle& tri, double t_max, HitReco
 // BVH (Bounding Volume Hierarchy)
 //   構築: SAH（Surface Area Heuristic）をビン分割で近似して、分割位置を「レイが当たりそうな確率 × 中身の数」で選ぶ
 //   走査: 再帰ではなくスタックで回し、近い子から先に調べる（遠い子は今の最短距離より奥なら丸ごと飛ばせる）
-//   参考: PBRT v4 4.3「Bounding Volume Hierarchies」, Wald "On fast Construction of SAH-based BVHs" (2007)
+//   参考: PBRT v4 7.3「Bounding Volume Hierarchies」, Wald "On fast Construction of SAH-based BVHs" (2007)
 struct BVHNode {
     AABB box;
     int left = -1, right = -1;
