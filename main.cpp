@@ -119,71 +119,179 @@ bool intersect_triangle(const Ray& r, const Triangle& tri, double t_max, HitReco
 }
 
 // BVH (Bounding Volume Hierarchy)
+//   構築: SAH（Surface Area Heuristic）をビン分割で近似して、分割位置を「レイが当たりそうな確率 × 中身の数」で選ぶ
+//   走査: 再帰ではなくスタックで回し、近い子から先に調べる（遠い子は今の最短距離より奥なら丸ごと飛ばせる）
+//   参考: PBRT v4 7.3「Bounding Volume Hierarchies」, Wald "On fast Construction of SAH-based BVHs" (2007)
 struct BVHNode {
     AABB box;
     int left = -1, right = -1;
     int start = 0, count = 0;
+    int axis = 0;            // 分割した軸（走査で近い子を先に選ぶのに使う）
 };
+
+// 逆数を先に計算しておくスラブ判定（ノードごとの割り算をなくす）
+inline bool hit_box(const AABB& b, const Vec3& o, const Vec3& inv, double t_min, double t_max) {
+    for (int a = 0; a < 3; ++a) {
+        double t0 = (b.bmin[a] - o[a]) * inv[a];
+        double t1 = (b.bmax[a] - o[a]) * inv[a];
+        if (inv[a] < 0.0) std::swap(t0, t1);
+        t_min = t0 > t_min ? t0 : t_min;
+        t_max = t1 < t_max ? t1 : t_max;
+        if (t_max < t_min) return false;
+    }
+    return true;
+}
+
+inline double surface_area(const AABB& b) {
+    Vec3 e = b.bmax - b.bmin;
+    if (e.x < 0) return 0.0;
+    return 2.0 * (e.x * e.y + e.y * e.z + e.z * e.x);
+}
 
 class BVH {
 public:
     std::vector<Triangle> tris;
     std::vector<BVHNode> nodes;
+    int max_depth = 0;
 
     void build(std::vector<Triangle>&& input_tris) {
         tris = std::move(input_tris);
         nodes.reserve(tris.size() * 2);
-        build_recursive(0, (int)tris.size());
+        build_recursive(0, (int)tris.size(), 1);
     }
 
-    bool hit(const Ray& r, HitRecord& rec) const {
-        return hit_node(0, r, rec);
-    }
+    // 一番手前の交差を探す
+    bool hit(const Ray& r, HitRecord& rec) const { return traverse(r, rec, false); }
+    // 何かに当たるかだけ知りたい（影の判定）。最初に見つかった時点で終わる
+    bool occluded(const Ray& r) const { HitRecord tmp; return traverse(r, tmp, true); }
 
 private:
-    int build_recursive(int start, int end) {
+    static constexpr int SAH_BINS = 16;
+    static constexpr int MAX_LEAF = 4;
+public:
+    static constexpr int STACK_SIZE = 128;
+private:
+    static constexpr double COST_TRAVERSE = 1.0;   // ノード1つ調べるコスト（三角形1つを 1 とした相対値）
+
+    int build_recursive(int start, int end, int depth) {
+        max_depth = std::max(max_depth, depth);
         int node_idx = (int)nodes.size();
         nodes.emplace_back();
-        AABB box;
+        AABB box, cbox;   // cbox = 重心の範囲（ビンの割り当てに使う）
         for (int i = start; i < end; ++i) {
             box.expand(tris[i].v0);
             box.expand(tris[i].v1);
             box.expand(tris[i].v2);
+            cbox.expand(tris[i].centroid());
         }
         nodes[node_idx].box = box;
         int count = end - start;
-        if (count <= 4) {
+        auto make_leaf = [&]() {
             nodes[node_idx].start = start;
             nodes[node_idx].count = count;
             return node_idx;
+        };
+        if (count <= 2) return make_leaf();
+
+        // 各軸を SAH_BINS 個のビンに分け、ビンの境目ごとに SAH コストを評価する
+        int best_axis = -1, best_split = -1;
+        double best_cost = INF;
+        for (int axis = 0; axis < 3; ++axis) {
+            double lo = cbox.bmin[axis], hi = cbox.bmax[axis];
+            if (hi - lo < 1e-12) continue;
+            AABB bin_box[SAH_BINS];
+            int bin_cnt[SAH_BINS] = {0};
+            double scale = SAH_BINS / (hi - lo);
+            for (int i = start; i < end; ++i) {
+                int b = std::min(SAH_BINS - 1, (int)((tris[i].centroid()[axis] - lo) * scale));
+                bin_cnt[b]++;
+                bin_box[b].expand(tris[i].v0);
+                bin_box[b].expand(tris[i].v1);
+                bin_box[b].expand(tris[i].v2);
+            }
+            // 左から・右から累積して、境目 k（ビン 0..k が左）ごとの面積×個数を求める
+            double left_area[SAH_BINS], right_area[SAH_BINS];
+            int left_cnt[SAH_BINS], right_cnt[SAH_BINS];
+            AABB acc; int n = 0;
+            for (int k = 0; k < SAH_BINS - 1; ++k) {
+                if (bin_cnt[k]) acc.expand(bin_box[k]);
+                n += bin_cnt[k];
+                left_area[k] = surface_area(acc); left_cnt[k] = n;
+            }
+            acc = AABB(); n = 0;
+            for (int k = SAH_BINS - 1; k > 0; --k) {
+                if (bin_cnt[k]) acc.expand(bin_box[k]);
+                n += bin_cnt[k];
+                right_area[k - 1] = surface_area(acc); right_cnt[k - 1] = n;
+            }
+            for (int k = 0; k < SAH_BINS - 1; ++k) {
+                if (left_cnt[k] == 0 || right_cnt[k] == 0) continue;
+                double cost = left_area[k] * left_cnt[k] + right_area[k] * right_cnt[k];
+                if (cost < best_cost) { best_cost = cost; best_axis = axis; best_split = k; }
+            }
         }
-        Vec3 extent = box.bmax - box.bmin;
-        int axis = (extent.x > extent.y && extent.x > extent.z) ? 0 : (extent.y > extent.z ? 1 : 2);
-        int mid = (start + end) / 2;
-        std::nth_element(tris.begin() + start, tris.begin() + mid, tris.begin() + end,
-            [axis](const Triangle& a, const Triangle& b) {
-                return a.centroid()[axis] < b.centroid()[axis];
-            });
-        int l = build_recursive(start, mid);
-        int r = build_recursive(mid, end);
+
+        double parent_area = surface_area(box);
+        double split_cost = COST_TRAVERSE + (parent_area > 0 ? best_cost / parent_area : INF);
+        // 分けても得しない（かつ十分少ない）なら葉にする
+        if (count <= MAX_LEAF && (best_axis < 0 || split_cost >= count)) return make_leaf();
+
+        int mid;
+        int axis;
+        if (best_axis >= 0) {
+            axis = best_axis;
+            double lo = cbox.bmin[axis];
+            double scale = SAH_BINS / (cbox.bmax[axis] - lo);
+            auto it = std::partition(tris.begin() + start, tris.begin() + end,
+                [&](const Triangle& t) {
+                    int b = std::min(SAH_BINS - 1, (int)((t.centroid()[axis] - lo) * scale));
+                    return b <= best_split;
+                });
+            mid = (int)(it - tris.begin());
+        } else {
+            // 重心がすべて同じ点（縮退）→ 個数で半分に割る
+            Vec3 extent = box.bmax - box.bmin;
+            axis = (extent.x > extent.y && extent.x > extent.z) ? 0 : (extent.y > extent.z ? 1 : 2);
+            mid = (start + end) / 2;
+        }
+        nodes[node_idx].axis = axis;
+        int l = build_recursive(start, mid, depth + 1);
+        int r = build_recursive(mid, end, depth + 1);
         nodes[node_idx].left = l;
         nodes[node_idx].right = r;
         return node_idx;
     }
 
-    bool hit_node(int idx, const Ray& r, HitRecord& rec) const {
-        const auto& node = nodes[idx];
-        if (!node.box.hit(r, 1e-6, rec.t)) return false;
-        if (node.count > 0) {
-            bool any_hit = false;
-            for (int i = 0; i < node.count; ++i) {
-                if (intersect_triangle(r, tris[node.start + i], rec.t, rec)) any_hit = true;
+    bool traverse(const Ray& r, HitRecord& rec, bool any_hit) const {
+        Vec3 inv(1.0 / r.d.x, 1.0 / r.d.y, 1.0 / r.d.z);
+        bool dir_neg[3] = {inv.x < 0, inv.y < 0, inv.z < 0};
+        // 子は「左 = 分割軸で小さい側」。レイが負の向きなら右（大きい側）が近い
+        int stack[STACK_SIZE];   // 積まれるのは最大で「木の深さ」個
+        int sp = 0;
+        stack[sp++] = 0;
+        bool found = false;
+        while (sp > 0) {
+            const BVHNode& node = nodes[stack[--sp]];
+            if (!hit_box(node.box, r.o, inv, 1e-6, rec.t)) continue;
+            if (node.count > 0) {
+                for (int i = 0; i < node.count; ++i) {
+                    if (intersect_triangle(r, tris[node.start + i], rec.t, rec)) {
+                        found = true;
+                        if (any_hit) return true;
+                    }
+                }
+                continue;
             }
-            return any_hit;
+            // 近い子を後に積む → 先に取り出される
+            if (dir_neg[node.axis]) {
+                stack[sp++] = node.left;
+                stack[sp++] = node.right;
+            } else {
+                stack[sp++] = node.right;
+                stack[sp++] = node.left;
+            }
         }
-        bool h1 = hit_node(node.left, r, rec);
-        bool h2 = hit_node(node.right, r, rec);
-        return h1 || h2;
+        return found;
     }
 };
 
@@ -311,8 +419,7 @@ double smoothstep(double e0, double e1, double x) {
 
 // 光源の方向に何もなければ true（影の判定）
 bool visible(const BVH& bvh, const Vec3& p, const Vec3& dir) {
-    HitRecord tmp;
-    return !bvh.hit({p, dir}, tmp);
+    return !bvh.occluded({p, dir});
 }
 
 Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, int max_depth) {
@@ -580,7 +687,15 @@ int main(int argc, char** argv) {
         }
     }
     BVH bvh;
+    double t_build = omp_get_wtime();
     bvh.build(std::move(tris));
+    std::cout << "BVH: " << bvh.nodes.size() << " nodes, depth " << bvh.max_depth << ", built in "
+              << (int)((omp_get_wtime() - t_build) * 1000) << " ms" << std::endl;
+    if (bvh.max_depth >= BVH::STACK_SIZE) {
+        std::cerr << "BVH が深すぎます（" << bvh.max_depth << "）。STACK_SIZE を増やしてください" << std::endl;
+        return 1;
+    }
+    double t_render = omp_get_wtime();
 
     // 指定の角度から、対象（蝶だけ or 全体）が画面に収まる距離にカメラを置く
     const CamParams& cp = ICON ? ICON_CAM : FULL_CAM;
@@ -729,6 +844,6 @@ int main(int argc, char** argv) {
     std::strftime(stamp, sizeof(stamp), "%Y-%m-%d-%H%M%S", std::localtime(&now));
     std::string out_name = std::string(stamp) + (ICON ? "-murasame-icon.png" : "-murasame.png");
     stbi_write_png(out_name.c_str(), W, H, 3, img.data(), W * 3);
-    std::cout << "Saved " << out_name << "!" << std::endl;
+    std::cout << "Saved " << out_name << "! (" << omp_get_wtime() - t_render << " s)" << std::endl;
     return 0;
 }
