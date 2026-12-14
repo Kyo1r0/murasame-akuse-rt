@@ -422,14 +422,20 @@ bool visible(const BVH& bvh, const Vec3& p, const Vec3& dir) {
     return !bvh.occluded({p, dir});
 }
 
-Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, int max_depth) {
+// first_hit: カメラからの1本目の交差を呼び出し側ですでに求めてあるなら渡す（BVH を二重に走査しない）
+//            nullptr なら1本目もここで調べる
+Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, int max_depth,
+           const HitRecord* first_hit = nullptr) {
     Vec3 throughput(1.0);
     Vec3 radiance(0.0);
     bool specular_path = true;   // カメラから直接 or 鏡面反射で来た光線か
 
     for (int depth = 0; depth < max_depth; ++depth) {
         HitRecord rec;
-        if (!bvh.hit(r, rec)) {
+        bool hit;
+        if (depth == 0 && first_hit) { rec = *first_hit; hit = true; }
+        else hit = bvh.hit(r, rec);
+        if (!hit) {
             // 拡散反射のあとはライトを直接計算済みなので、空だけを足す（粒の原因だった二重カウントを防ぐ）
             radiance = radiance + throughput * sample_environment(r.d, specular_path);
             break;
@@ -738,12 +744,17 @@ int main(int argc, char** argv) {
                 double u = ((x + rng.next()) / W * 2.0 - 1.0) * half_w;
                 double v = ((1.0 - (y + rng.next()) / H) * 2.0 - 1.0) * half_h;
                 Vec3 dir = (forward + right * u + up * v).normalize();
+                Vec3 c;
                 if (ICON) {
+                    // 1本目の交差をここで1回だけ求め、当たったらそのまま trace に渡す
+                    // （以前は「当たったか」を調べたあと trace の中でもう一度同じレイを走査していた）
                     HitRecord probe;
                     if (!bvh.hit({cam_pos, dir}, probe)) continue;  // 背景は後で単色で塗る
                     ++hits;
+                    c = trace({cam_pos, dir}, bvh, mats, rng, 10, &probe);
+                } else {
+                    c = trace({cam_pos, dir}, bvh, mats, rng, 10);
                 }
-                Vec3 c = trace({cam_pos, dir}, bvh, mats, rng, 10);
                 // ホタル（極端に明るい点）を抑える
                 double m = std::max({c.x, c.y, c.z});
                 if (m > 20.0) c = c * (20.0 / m);
