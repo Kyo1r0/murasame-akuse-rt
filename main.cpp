@@ -125,6 +125,12 @@ bool intersect_triangle(const Ray& r, const Triangle& tri, double t_max, HitReco
 //   構築: SAH（Surface Area Heuristic）をビン分割で近似して、分割位置を「レイが当たりそうな確率 × 中身の数」で選ぶ
 //   走査: 再帰ではなくスタックで回し、近い子から先に調べる（遠い子は今の最短距離より奥なら丸ごと飛ばせる）
 //   参考: PBRT v4 7.3「Bounding Volume Hierarchies」, Wald "On fast Construction of SAH-based BVHs" (2007)
+// 走査コストの計測用（--heatmap）。何個の箱と三角形を調べたか
+struct TraversalStats {
+    int nodes = 0;   // 取り出して箱の判定をしたノード数
+    int tris = 0;    // 交差判定をした三角形の数
+};
+
 struct BVHNode {
     AABB box;
     int left = -1, right = -1;
@@ -164,9 +170,11 @@ public:
     }
 
     // 一番手前の交差を探す
-    bool hit(const Ray& r, HitRecord& rec) const { return traverse(r, rec, false); }
+    bool hit(const Ray& r, HitRecord& rec) const { return traverse<false>(r, rec, false, nullptr); }
     // 何かに当たるかだけ知りたい（影の判定）。最初に見つかった時点で終わる
-    bool occluded(const Ray& r) const { HitRecord tmp; return traverse(r, tmp, true); }
+    bool occluded(const Ray& r) const { HitRecord tmp; return traverse<false>(r, tmp, true, nullptr); }
+    // hit と同じだが、調べたノード数・三角形数を数える（ヒートマップ用。通常の描画では使わない）
+    bool hit_counted(const Ray& r, HitRecord& rec, TraversalStats& st) const { return traverse<true>(r, rec, false, &st); }
 
 private:
     static constexpr int SAH_BINS = 16;
@@ -265,7 +273,9 @@ private:
         return node_idx;
     }
 
-    bool traverse(const Ray& r, HitRecord& rec, bool any_hit) const {
+    // COUNT はコンパイル時の定数なので、通常の描画（COUNT=false）では数える処理ごと消える
+    template <bool COUNT>
+    bool traverse(const Ray& r, HitRecord& rec, bool any_hit, TraversalStats* st) const {
         Vec3 inv(1.0 / r.d.x, 1.0 / r.d.y, 1.0 / r.d.z);
         bool dir_neg[3] = {inv.x < 0, inv.y < 0, inv.z < 0};
         // 子は「左 = 分割軸で小さい側」。レイが負の向きなら右（大きい側）が近い
@@ -275,8 +285,10 @@ private:
         bool found = false;
         while (sp > 0) {
             const BVHNode& node = nodes[stack[--sp]];
+            if constexpr (COUNT) st->nodes++;
             if (!hit_box(node.box, r.o, inv, 1e-6, rec.t)) continue;
             if (node.count > 0) {
+                if constexpr (COUNT) st->tris += node.count;
                 for (int i = 0; i < node.count; ++i) {
                     if (intersect_triangle(r, tris[node.start + i], rec.t, rec)) {
                         found = true;
@@ -604,6 +616,73 @@ struct Progress {
     }
 };
 
+// 0〜1 の値を viridis 風の色（暗い紫 → 青 → 緑 → 黄）にする。明るさが単調に増えるので白黒印刷でも読める
+Vec3 heat_color(double t) {
+    static const double stops[5][3] = {
+        {68, 1, 84}, {59, 82, 139}, {33, 145, 140}, {94, 201, 98}, {253, 231, 37}};
+    t = std::clamp(t, 0.0, 1.0) * 4.0;
+    int i = std::min(3, (int)t);
+    double f = t - i;
+    return Vec3(stops[i][0] + (stops[i + 1][0] - stops[i][0]) * f,
+                stops[i][1] + (stops[i + 1][1] - stops[i][1]) * f,
+                stops[i][2] + (stops[i + 1][2] - stops[i][2]) * f) / 255.0;
+}
+
+// --heatmap: カメラからの1本目のレイで、BVH のノードを何個調べたかを色にする
+//   SAH や近い子優先の効果、「どこが重いか」（細い鎖が重なる所、蝶のふち など）が目で見える
+//   参考: PBRT v4 7.3, Aila & Laine "Understanding the Efficiency of Ray Traversal on GPUs" (2009)
+int render_heatmap(const BVH& bvh, int W, int H, int SPP, bool ICON, const Vec3& cam_pos,
+                   const Vec3& forward, const Vec3& right, const Vec3& up, double half_w, double half_h,
+                   const std::string& out_path, double t_render) {
+    int spp = std::max(1, SPP);
+    std::vector<double> cost((size_t)W * H, 0.0), tri_cost((size_t)W * H, 0.0);
+    std::cout << "Heatmap " << W << "x" << H << " (" << spp << " rays/pixel)..." << std::endl;
+    #pragma omp parallel for schedule(dynamic, 1)
+    for (int y = 0; y < H; ++y) {
+        RNG rng(1337 + (uint64_t)y * 9973);
+        for (int x = 0; x < W; ++x) {
+            TraversalStats st;
+            for (int s = 0; s < spp; ++s) {
+                double u = ((x + rng.next()) / W * 2.0 - 1.0) * half_w;
+                double v = ((1.0 - (y + rng.next()) / H) * 2.0 - 1.0) * half_h;
+                Vec3 dir = (forward + right * u + up * v).normalize();
+                HitRecord rec;
+                bvh.hit_counted({cam_pos, dir}, rec, st);
+            }
+            cost[(size_t)y * W + x] = (double)st.nodes / spp;
+            tri_cost[(size_t)y * W + x] = (double)st.tris / spp;
+        }
+    }
+    // 色の目盛り：一部の極端なピクセルに引っ張られないよう、上位 1% の値を「黄色」に合わせる
+    std::vector<double> sorted = cost;
+    size_t k = std::min(sorted.size() - 1, (size_t)(sorted.size() * 0.99));
+    std::nth_element(sorted.begin(), sorted.begin() + k, sorted.end());
+    double scale = std::max(1.0, sorted[k]);
+    double sum = 0, sum_t = 0, mx = 0;
+    for (size_t i = 0; i < cost.size(); ++i) { sum += cost[i]; sum_t += tri_cost[i]; mx = std::max(mx, cost[i]); }
+
+    std::vector<unsigned char> img((size_t)W * H * 3);
+    for (size_t i = 0; i < cost.size(); ++i) {
+        Vec3 c = heat_color(cost[i] / scale);
+        img[i * 3 + 0] = (unsigned char)(c.x * 255.99);
+        img[i * 3 + 1] = (unsigned char)(c.y * 255.99);
+        img[i * 3 + 2] = (unsigned char)(c.z * 255.99);
+    }
+    std::time_t now = std::time(nullptr);
+    char stamp[32];
+    std::strftime(stamp, sizeof(stamp), "%Y-%m-%d-%H%M%S", std::localtime(&now));
+    std::string out_name = !out_path.empty() ? out_path
+                         : std::string(stamp) + (ICON ? "-murasame-icon-heatmap.png" : "-murasame-heatmap.png");
+    if (!stbi_write_png(out_name.c_str(), W, H, 3, img.data(), W * 3)) {
+        std::cerr << "PNG の書き出しに失敗しました: " << out_name << std::endl;
+        return 1;
+    }
+    std::printf("Heatmap: 1レイあたり ノード 平均 %.1f / 最大 %.1f、三角形 平均 %.1f（黄色 = %.0f ノード以上）\n",
+                sum / cost.size(), mx, sum_t / cost.size(), scale);
+    std::cout << "Saved " << out_name << "! (" << omp_get_wtime() - t_render << " s)" << std::endl;
+    return 0;
+}
+
 // ACES Filmic（Narkowicz 近似）トーンマッピング
 double aces(double x) {
     const double a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
@@ -615,8 +694,10 @@ int main(int argc, char** argv) {
     //   例: ./render 256 800 1200        … 従来どおり全体（日時-murasame.png）
     //       ./render 512 1024 1024 icon  … SNSアイコン（日時-murasame-icon.png）
     //       ./render 64 512 512 icon -o test.png  … 出力ファイル名を指定（-o はどの位置に書いてもよい）
+    //       ./render 4 512 512 icon --heatmap     … BVH 走査コストのヒートマップ（日時-murasame-icon-heatmap.png）
     // -o などのオプションを先に取り除き、残りを従来どおり位置で解釈する（既存の引数の意味は変えない）
     std::string out_path;   // 空なら従来どおり日時から名前を作る
+    bool HEATMAP = false;   // --heatmap: 色の代わりに「1本目のレイで BVH を何ノード調べたか」を描く（デバッグ用）
     std::vector<std::string> args;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -626,6 +707,8 @@ int main(int argc, char** argv) {
                 return 1;
             }
             out_path = argv[++i];
+        } else if (a == "--heatmap") {
+            HEATMAP = true;
         } else {
             args.push_back(a);
         }
@@ -802,6 +885,9 @@ int main(int argc, char** argv) {
     right = r2; up = u2;
 
     std::vector<unsigned char> img((size_t)W * H * 3);
+
+    if (HEATMAP) return render_heatmap(bvh, W, H, SPP, ICON, cam_pos, forward, right, up, half_w, half_h,
+                                       out_path, t_render);
 
     std::cout << "Rendering " << W << "x" << H << " (" << SPP << " spp) with "
               << omp_get_max_threads() << " threads..." << std::endl;
