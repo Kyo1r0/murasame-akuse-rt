@@ -611,13 +611,29 @@ double aces(double x) {
 }
 
 int main(int argc, char** argv) {
-    // 使い方: ./render [SPP] [幅] [高さ] [icon]
+    // 使い方: ./render [SPP] [幅] [高さ] [icon] [-o 出力ファイル名]
     //   例: ./render 256 800 1200        … 従来どおり全体（日時-murasame.png）
     //       ./render 512 1024 1024 icon  … SNSアイコン（日時-murasame-icon.png）
-    int SPP = argc > 1 ? std::atoi(argv[1]) : 128;
-    int W   = argc > 2 ? std::atoi(argv[2]) : 800;
-    int H   = argc > 3 ? std::atoi(argv[3]) : 1200;
-    bool ICON = argc > 4 && std::string(argv[4]) == "icon";
+    //       ./render 64 512 512 icon -o test.png  … 出力ファイル名を指定（-o はどの位置に書いてもよい）
+    // -o などのオプションを先に取り除き、残りを従来どおり位置で解釈する（既存の引数の意味は変えない）
+    std::string out_path;   // 空なら従来どおり日時から名前を作る
+    std::vector<std::string> args;
+    for (int i = 1; i < argc; ++i) {
+        std::string a = argv[i];
+        if (a == "-o") {
+            if (i + 1 >= argc) {
+                std::cerr << "-o のあとに出力ファイル名を書いてください（例: -o out.png）" << std::endl;
+                return 1;
+            }
+            out_path = argv[++i];
+        } else {
+            args.push_back(a);
+        }
+    }
+    int SPP = args.size() > 0 ? std::atoi(args[0].c_str()) : 128;
+    int W   = args.size() > 1 ? std::atoi(args[1].c_str()) : 800;
+    int H   = args.size() > 2 ? std::atoi(args[2].c_str()) : 1200;
+    bool ICON = args.size() > 3 && args[3] == "icon";
     double t_start = omp_get_wtime();   // 経過時間の内訳表示用
 
     tinyobj::ObjReaderConfig reader_config;
@@ -914,8 +930,12 @@ int main(int argc, char** argv) {
     std::time_t now = std::time(nullptr);
     char stamp[32];
     std::strftime(stamp, sizeof(stamp), "%Y-%m-%d-%H%M%S", std::localtime(&now));
-    std::string out_name = std::string(stamp) + (ICON ? "-murasame-icon.png" : "-murasame.png");
-    stbi_write_png(out_name.c_str(), W, H, 3, img.data(), W * 3);
+    std::string out_name = !out_path.empty() ? out_path
+                         : std::string(stamp) + (ICON ? "-murasame-icon.png" : "-murasame.png");
+    if (!stbi_write_png(out_name.c_str(), W, H, 3, img.data(), W * 3)) {
+        std::cerr << "PNG の書き出しに失敗しました: " << out_name << std::endl;
+        return 1;
+    }
     double t_end = omp_get_wtime();
     std::cout << "Saved " << out_name << "! (" << t_end - t_render << " s)" << std::endl;
     // 経過時間の内訳（どこに時間がかかっているかを見る）
