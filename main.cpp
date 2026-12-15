@@ -4,7 +4,9 @@
 #include "stb_image_write.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <ctime>
 #include <fstream>
@@ -14,6 +16,7 @@
 #include <string>
 #include <vector>
 #include <omp.h>
+#include <unistd.h>   // isatty（進捗表示を端末とログで出し分ける）
 
 constexpr double PI = 3.14159265358979323846;
 constexpr double INF = std::numeric_limits<double>::infinity();
@@ -550,6 +553,57 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
     return radiance;
 }
 
+// 描画の進捗表示（行単位）。端末なら同じ行を \r で書き換え、ログ（リダイレクト先）なら 10% ごとに1行
+struct Progress {
+    int total;
+    double t0;
+    bool tty;
+    std::atomic<int> done{0};
+    std::atomic<int> next_report;   // ログ出力時の次の報告しきい値（行数）
+    std::atomic<double> last_print{0.0};   // 端末出力の間引き用
+    Progress(int total_rows) : total(total_rows), t0(omp_get_wtime()), tty(isatty(fileno(stderr))),
+                               next_report(std::max(1, total_rows / 10)) {}
+    // 1行描き終わるたびに呼ぶ（どのスレッドからでもよい）
+    void row_done() {
+        int d = ++done;
+        double now = omp_get_wtime();
+        if (tty) {
+            // 0.2 秒に1回だけ表示（毎行出すと端末への出力のほうが重くなる）
+            if (d != total && now - last_print < 0.2) return;
+            #pragma omp critical(progress_print)
+            {
+                if (d == total || now - last_print >= 0.2) {
+                    last_print = now;
+                    print(d, now, '\r');
+                    if (d == total) std::fputc('\n', stderr);
+                }
+            }
+        } else {
+            if (d == total) {   // 最後の1行は必ず表示（100%）
+                #pragma omp critical(progress_print)
+                print(d, now, '\n');
+                return;
+            }
+            int th = next_report.load();
+            if (d < th) return;
+            // しきい値を越えた最初のスレッドだけが表示する
+            if (next_report.compare_exchange_strong(th, th + std::max(1, total / 10))) {
+                #pragma omp critical(progress_print)
+                print(d, now, '\n');
+            }
+        }
+    }
+    void print(int d, double now, char end) const {
+        double el = now - t0;
+        double frac = (double)d / total;
+        // 残り時間 = ここまでの速さが続くと仮定した単純な見積もり
+        double remain = frac > 0 ? el * (1.0 - frac) / frac : 0.0;
+        std::fprintf(stderr, "  描画中 %3d%% (%d/%d 行) 経過 %.1f s / 残り約 %.1f s%s%c",
+                     (int)(frac * 100.0), d, total, el, remain, end == '\r' ? "   " : "", end);
+        std::fflush(stderr);
+    }
+};
+
 // ACES Filmic（Narkowicz 近似）トーンマッピング
 double aces(double x) {
     const double a = 2.51, b = 0.03, c = 2.43, d = 0.59, e = 0.14;
@@ -564,6 +618,7 @@ int main(int argc, char** argv) {
     int W   = argc > 2 ? std::atoi(argv[2]) : 800;
     int H   = argc > 3 ? std::atoi(argv[3]) : 1200;
     bool ICON = argc > 4 && std::string(argv[4]) == "icon";
+    double t_start = omp_get_wtime();   // 経過時間の内訳表示用
 
     tinyobj::ObjReaderConfig reader_config;
     reader_config.mtl_search_path = "./";
@@ -667,7 +722,8 @@ int main(int argc, char** argv) {
         }
     }
 
-    std::cout << "Loaded triangles: " << tris.size() << std::endl;
+    double t_loaded = omp_get_wtime();
+    std::cout << "Loaded triangles: " << tris.size() << " (" << (int)((t_loaded - t_start) * 1000) << " ms)" << std::endl;
     // 蝶の板の平面（中心・法線・面内の向き）を三角形から求める（帯ハイライト用）
     {
         Vec3 nsum(0), csum(0);
@@ -734,6 +790,7 @@ int main(int argc, char** argv) {
     std::cout << "Rendering " << W << "x" << H << " (" << SPP << " spp) with "
               << omp_get_max_threads() << " threads..." << std::endl;
 
+    Progress progress(H);
     #pragma omp parallel for schedule(dynamic, 1)
     for (int y = 0; y < H; ++y) {
         RNG rng(1337 + (uint64_t)y * 9973);
@@ -782,7 +839,9 @@ int main(int argc, char** argv) {
             img[idx + 1] = (unsigned char)(std::clamp(out.y, 0.0, 1.0) * 255.99);
             img[idx + 2] = (unsigned char)(std::clamp(out.z, 0.0, 1.0) * 255.99);
         }
+        progress.row_done();
     }
+    double t_traced = omp_get_wtime();
 
     // ---- 輪郭線（イラスト風）：オブジェクトが変わる所と、奥行きが大きく飛ぶ所に、手前側に線を引く ----
     if (OUTLINE) {
@@ -848,6 +907,8 @@ int main(int argc, char** argv) {
         }
     }
 
+    double t_outlined = omp_get_wtime();
+
     // 出力ファイル名：実行日時-murasame.png（例: 2026-12-03-142130-murasame.png）
     // アイコンモードは 2026-12-03-142130-murasame-icon.png
     std::time_t now = std::time(nullptr);
@@ -855,6 +916,11 @@ int main(int argc, char** argv) {
     std::strftime(stamp, sizeof(stamp), "%Y-%m-%d-%H%M%S", std::localtime(&now));
     std::string out_name = std::string(stamp) + (ICON ? "-murasame-icon.png" : "-murasame.png");
     stbi_write_png(out_name.c_str(), W, H, 3, img.data(), W * 3);
-    std::cout << "Saved " << out_name << "! (" << omp_get_wtime() - t_render << " s)" << std::endl;
+    double t_end = omp_get_wtime();
+    std::cout << "Saved " << out_name << "! (" << t_end - t_render << " s)" << std::endl;
+    // 経過時間の内訳（どこに時間がかかっているかを見る）
+    std::printf("Time: 読み込み %.2f s / BVH構築 %.2f s / 描画 %.2f s / 輪郭線 %.2f s / 保存 %.2f s / 合計 %.2f s\n",
+                t_loaded - t_start, t_render - t_loaded, t_traced - t_render,
+                t_outlined - t_traced, t_end - t_outlined, t_end - t_start);
     return 0;
 }
