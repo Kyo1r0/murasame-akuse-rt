@@ -355,7 +355,11 @@ constexpr double ENV_RIM      = 2.2;   // リムライトの強さ
 constexpr double EXPOSURE     = 1.25;  // 露出
 constexpr double SATURATION   = 1.10;  // 彩度（1.0 で無補正）
 // ===== イラスト風の見た目 =====
-constexpr bool   ILLUST        = true;   // false で従来の写実寄りの計算
+// make ILLUST=0（または -DMURASAME_ILLUST=0）で写実寄りの計算に切り替えられる
+#ifndef MURASAME_ILLUST
+#define MURASAME_ILLUST 1
+#endif
+constexpr bool   ILLUST        = MURASAME_ILLUST != 0;   // false で従来の写実寄りの計算
 constexpr double TOON_SOFT     = 0.06;   // 明暗の境目のぼかし幅（小さいほどパキッと2段階）
 constexpr double SHADOW_LEVEL  = 0.0;    // 陰の側に残すキーライトの割合（0〜1）
 constexpr double HL_SIZE_DEG   = 7.0;    // ハイライトの大きさ（角度）
