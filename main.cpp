@@ -593,7 +593,7 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
     return radiance;
 }
 
-// 描画の進捗表示（行単位）。端末なら同じ行を \r で書き換え、ログ（リダイレクト先）なら 10% ごとに1行
+// 描画の進捗表示（タイル単位）。端末なら同じ行を \r で書き換え、ログ（リダイレクト先）なら 10% ごとに1行
 struct Progress {
     int total;
     double t0;
@@ -601,10 +601,12 @@ struct Progress {
     std::atomic<int> done{0};
     std::atomic<int> next_report;   // ログ出力時の次の報告しきい値（行数）
     std::atomic<double> last_print{0.0};   // 端末出力の間引き用
-    Progress(int total_rows) : total(total_rows), t0(omp_get_wtime()), tty(isatty(fileno(stderr))),
-                               next_report(std::max(1, total_rows / 10)) {}
-    // 1行描き終わるたびに呼ぶ（どのスレッドからでもよい）
-    void row_done() {
+    const char* unit;   // 単位の名前（"タイル" など）
+    Progress(int total_units, const char* unit_name = "行")
+        : total(total_units), t0(omp_get_wtime()), tty(isatty(fileno(stderr))),
+          next_report(std::max(1, total_units / 10)), unit(unit_name) {}
+    // 1単位（行・タイル）描き終わるたびに呼ぶ（どのスレッドからでもよい）
+    void unit_done() {
         int d = ++done;
         double now = omp_get_wtime();
         if (tty) {
@@ -619,7 +621,7 @@ struct Progress {
                 }
             }
         } else {
-            if (d == total) {   // 最後の1行は必ず表示（100%）
+            if (d == total) {   // 最後は必ず表示（100%）
                 #pragma omp critical(progress_print)
                 print(d, now, '\n');
                 return;
@@ -638,8 +640,8 @@ struct Progress {
         double frac = (double)d / total;
         // 残り時間 = ここまでの速さが続くと仮定した単純な見積もり
         double remain = frac > 0 ? el * (1.0 - frac) / frac : 0.0;
-        std::fprintf(stderr, "  描画中 %3d%% (%d/%d 行) 経過 %.1f s / 残り約 %.1f s%s%c",
-                     (int)(frac * 100.0), d, total, el, remain, end == '\r' ? "   " : "", end);
+        std::fprintf(stderr, "  描画中 %3d%% (%d/%d %s) 経過 %.1f s / 残り約 %.1f s%s%c",
+                     (int)(frac * 100.0), d, total, unit, el, remain, end == '\r' ? "   " : "", end);
         std::fflush(stderr);
     }
 };
@@ -920,56 +922,67 @@ int main(int argc, char** argv) {
     std::cout << "Rendering " << W << "x" << H << " (" << SPP << " spp) with "
               << omp_get_max_threads() << " threads..." << std::endl;
 
-    Progress progress(H);
+    // タイル（TILE x TILE ピクセル）単位で並列化する
+    //   行単位より仕事の粒がそろい、重い所（蝶の中央）が1スレッドに偏りにくい。
+    //   近いピクセルは BVH の同じノードを通るので、キャッシュにも乗りやすい（PBRT v4 1.3.4 も 16x16 のタイル）
+    //   乱数はピクセルごとなので、タイルの大きさやスレッド数を変えても画像は同じ
+    constexpr int TILE = 16;
+    const int tiles_x = (W + TILE - 1) / TILE, tiles_y = (H + TILE - 1) / TILE;
+    const int n_tiles = tiles_x * tiles_y;
+    Progress progress(n_tiles, "タイル");
     #pragma omp parallel for schedule(dynamic, 1)
-    for (int y = 0; y < H; ++y) {
-        for (int x = 0; x < W; ++x) {
-            RNG rng = RNG::for_pixel(x, y);   // ピクセルごとに独立した乱数（以前は行ごと）
-            Vec3 col(0);
-            int hits = 0;   // カメラから直接モデルに当たったサンプル数（背景との境界のアンチエイリアス用）
-            for (int s = 0; s < SPP; ++s) {
-                double u = ((x + rng.next()) / W * 2.0 - 1.0) * half_w;
-                double v = ((1.0 - (y + rng.next()) / H) * 2.0 - 1.0) * half_h;
-                Vec3 dir = (forward + right * u + up * v).normalize();
-                Vec3 c;
-                if (ICON) {
-                    // 1本目の交差をここで1回だけ求め、当たったらそのまま trace に渡す
-                    // （以前は「当たったか」を調べたあと trace の中でもう一度同じレイを走査していた）
-                    HitRecord probe;
-                    if (!bvh.hit({cam_pos, dir}, probe)) continue;  // 背景は後で単色で塗る
-                    ++hits;
-                    c = trace({cam_pos, dir}, bvh, mats, rng, 10, &probe);
-                } else {
-                    c = trace({cam_pos, dir}, bvh, mats, rng, 10);
+    for (int ti = 0; ti < n_tiles; ++ti) {
+        const int x0 = (ti % tiles_x) * TILE, y0 = (ti / tiles_x) * TILE;
+        const int x1 = std::min(W, x0 + TILE), y1 = std::min(H, y0 + TILE);
+        for (int y = y0; y < y1; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                RNG rng = RNG::for_pixel(x, y);   // ピクセルごとに独立した乱数
+                Vec3 col(0);
+                int hits = 0;   // カメラから直接モデルに当たったサンプル数（背景との境界のアンチエイリアス用）
+                for (int s = 0; s < SPP; ++s) {
+                    double u = ((x + rng.next()) / W * 2.0 - 1.0) * half_w;
+                    double v = ((1.0 - (y + rng.next()) / H) * 2.0 - 1.0) * half_h;
+                    Vec3 dir = (forward + right * u + up * v).normalize();
+                    Vec3 c;
+                    if (ICON) {
+                        // 1本目の交差をここで1回だけ求め、当たったらそのまま trace に渡す
+                        // （以前は「当たったか」を調べたあと trace の中でもう一度同じレイを走査していた）
+                        HitRecord probe;
+                        if (!bvh.hit({cam_pos, dir}, probe)) continue;  // 背景は後で単色で塗る
+                        ++hits;
+                        c = trace({cam_pos, dir}, bvh, mats, rng, 10, &probe);
+                    } else {
+                        c = trace({cam_pos, dir}, bvh, mats, rng, 10);
+                    }
+                    // ホタル（極端に明るい点）を抑える
+                    double m = std::max({c.x, c.y, c.z});
+                    if (m > 20.0) c = c * (20.0 / m);
+                    col = col + c;
                 }
-                // ホタル（極端に明るい点）を抑える
-                double m = std::max({c.x, c.y, c.z});
-                if (m > 20.0) c = c * (20.0 / m);
-                col = col + c;
-            }
-            int n = ICON ? std::max(hits, 1) : SPP;
-            col = col / (double)n * EXPOSURE;
+                int n = ICON ? std::max(hits, 1) : SPP;
+                col = col / (double)n * EXPOSURE;
 
-            // 彩度補正
-            double lum = 0.2126 * col.x + 0.7152 * col.y + 0.0722 * col.z;
-            col = Vec3(lum) + (col - Vec3(lum)) * SATURATION;
-            col = {std::max(0.0, col.x), std::max(0.0, col.y), std::max(0.0, col.z)};
+                // 彩度補正
+                double lum = 0.2126 * col.x + 0.7152 * col.y + 0.0722 * col.z;
+                col = Vec3(lum) + (col - Vec3(lum)) * SATURATION;
+                col = {std::max(0.0, col.x), std::max(0.0, col.y), std::max(0.0, col.z)};
 
-            // ACES トーンマッピング + ガンマ補正 (2.2)
-            auto tonemap = [](double c) { return std::pow(aces(c), 1.0 / 2.2); };
-            size_t idx = ((size_t)y * W + x) * 3;
-            Vec3 out(tonemap(col.x), tonemap(col.y), tonemap(col.z));
-            if (ICON) {
-                // 背景色は補正をかけずそのまま出す。モデルとの境界は当たった割合で混ぜる
-                double a = (double)hits / SPP;
-                Vec3 bg(ICON_BG[0] / 255.0, ICON_BG[1] / 255.0, ICON_BG[2] / 255.0);
-                out = out * a + bg * (1.0 - a);
+                // ACES トーンマッピング + ガンマ補正 (2.2)
+                auto tonemap = [](double c) { return std::pow(aces(c), 1.0 / 2.2); };
+                size_t idx = ((size_t)y * W + x) * 3;
+                Vec3 out(tonemap(col.x), tonemap(col.y), tonemap(col.z));
+                if (ICON) {
+                    // 背景色は補正をかけずそのまま出す。モデルとの境界は当たった割合で混ぜる
+                    double a = (double)hits / SPP;
+                    Vec3 bg(ICON_BG[0] / 255.0, ICON_BG[1] / 255.0, ICON_BG[2] / 255.0);
+                    out = out * a + bg * (1.0 - a);
+                }
+                img[idx + 0] = (unsigned char)(std::clamp(out.x, 0.0, 1.0) * 255.99);
+                img[idx + 1] = (unsigned char)(std::clamp(out.y, 0.0, 1.0) * 255.99);
+                img[idx + 2] = (unsigned char)(std::clamp(out.z, 0.0, 1.0) * 255.99);
             }
-            img[idx + 0] = (unsigned char)(std::clamp(out.x, 0.0, 1.0) * 255.99);
-            img[idx + 1] = (unsigned char)(std::clamp(out.y, 0.0, 1.0) * 255.99);
-            img[idx + 2] = (unsigned char)(std::clamp(out.z, 0.0, 1.0) * 255.99);
         }
-        progress.row_done();
+        progress.unit_done();
     }
     double t_traced = omp_get_wtime();
 
