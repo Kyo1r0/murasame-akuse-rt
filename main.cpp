@@ -12,7 +12,6 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
-#include <random>
 #include <string>
 #include <vector>
 #include <omp.h>
@@ -310,12 +309,37 @@ private:
     }
 };
 
-// 乱数ユーティリティ
+// 乱数ユーティリティ：PCG32（O'Neill 2014, https://www.pcg-random.org/）
+//   状態 64bit・出力 32bit の小さな乱数。mt19937_64（状態 2.5KB）より軽く、統計的な質も十分
+//   PBRT v4 も同じ PCG32 を使い、ピクセルごとに「系列（stream）」を変えている（PBRT v4 B.2.11）
+inline uint64_t splitmix64(uint64_t z) {   // 整数を「よく混ぜる」ハッシュ（ピクセル座標 → シード）
+    z += 0x9e3779b97f4a7c15ULL;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
 struct RNG {
-    std::mt19937_64 gen;
-    std::uniform_real_distribution<double> dist{0.0, 1.0};
-    RNG(uint64_t seed) : gen(seed) {}
-    double next() { return dist(gen); }
+    uint64_t state = 0, inc = 1;
+    // seed: 開始位置、seq: 系列番号（違う系列どうしは重ならない）
+    explicit RNG(uint64_t seed, uint64_t seq = 0x14057b7ef767814fULL) {
+        inc = (seq << 1u) | 1u;
+        next_u32();
+        state += seed;
+        next_u32();
+    }
+    // ピクセル (x, y) 専用の乱数。並列化の分け方（行・タイル）やスレッド数を変えても同じ画像になる
+    static RNG for_pixel(int x, int y, uint64_t salt = 1337) {
+        uint64_t key = ((uint64_t)(uint32_t)y << 32) | (uint32_t)x;
+        return RNG(splitmix64(key ^ salt), splitmix64(key + salt));
+    }
+    uint32_t next_u32() {
+        uint64_t old = state;
+        state = old * 6364136223846793005ULL + inc;
+        uint32_t xorshifted = (uint32_t)(((old >> 18u) ^ old) >> 27u);
+        uint32_t rot = (uint32_t)(old >> 59u);
+        return (xorshifted >> rot) | (xorshifted << ((-rot) & 31));
+    }
+    double next() { return next_u32() * 0x1p-32; }   // [0, 1)
     Vec3 in_unit_sphere() {
         while (true) {
             Vec3 p(next() * 2 - 1, next() * 2 - 1, next() * 2 - 1);
@@ -643,8 +667,8 @@ int render_heatmap(const BVH& bvh, int W, int H, int SPP, bool ICON, const Vec3&
     std::cout << "Heatmap " << W << "x" << H << " (" << spp << " rays/pixel)..." << std::endl;
     #pragma omp parallel for schedule(dynamic, 1)
     for (int y = 0; y < H; ++y) {
-        RNG rng(1337 + (uint64_t)y * 9973);
         for (int x = 0; x < W; ++x) {
+            RNG rng = RNG::for_pixel(x, y);
             TraversalStats st;
             for (int s = 0; s < spp; ++s) {
                 double u = ((x + rng.next()) / W * 2.0 - 1.0) * half_w;
@@ -899,8 +923,8 @@ int main(int argc, char** argv) {
     Progress progress(H);
     #pragma omp parallel for schedule(dynamic, 1)
     for (int y = 0; y < H; ++y) {
-        RNG rng(1337 + (uint64_t)y * 9973);
         for (int x = 0; x < W; ++x) {
+            RNG rng = RNG::for_pixel(x, y);   // ピクセルごとに独立した乱数（以前は行ごと）
             Vec3 col(0);
             int hits = 0;   // カメラから直接モデルに当たったサンプル数（背景との境界のアンチエイリアス用）
             for (int s = 0; s < SPP; ++s) {
