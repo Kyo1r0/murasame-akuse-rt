@@ -467,6 +467,42 @@ double smoothstep(double e0, double e1, double x) {
     return t * t * (3.0 - 2.0 * t);
 }
 
+// ===== GGX マイクロファセット（金属の反射） =====
+//   表面を「向きがばらばらな小さな鏡の集まり」と考え、その向きの分布を GGX（Trowbridge–Reitz）で表す
+//   サンプリングは「見えている微小面の法線の分布」（VNDF, Heitz 2018）から引く → 重みが G2/G1 だけになり、ばらつきが小さい
+//   参考: PBRT v4 9.6「Roughness Using Microfacet Theory」, Heitz "Sampling the GGX Distribution of Visible Normals" (JCGT 2018)
+
+// n を z 軸とする正規直交基底（Duff et al. "Building an Orthonormal Basis, Revisited" 2017）
+inline void onb(const Vec3& n, Vec3& t, Vec3& b) {
+    double sign = std::copysign(1.0, n.z);
+    double a = -1.0 / (sign + n.z);
+    double c = n.x * n.y * a;
+    t = Vec3(1.0 + sign * n.x * n.x * a, sign * c, -sign * n.x);
+    b = Vec3(c, sign + n.y * n.y * a, -n.y);
+}
+
+// Smith の Λ（局所座標、z が法線）。G1 = 1 / (1 + Λ)
+inline double smith_lambda(const Vec3& w, double alpha) {
+    double cos2 = w.z * w.z;
+    if (cos2 <= 0.0) return INF;
+    double tan2 = std::max(0.0, 1.0 - cos2) / cos2;
+    return 0.5 * (-1.0 + std::sqrt(1.0 + alpha * alpha * tan2));
+}
+
+// 視線 wo（局所座標、上向き）から見える微小面の法線を1つ引く（等方 GGX、Heitz 2018 のアルゴリズム）
+Vec3 sample_ggx_vndf(const Vec3& wo, double alpha, double u1, double u2) {
+    Vec3 vh = Vec3(alpha * wo.x, alpha * wo.y, wo.z).normalize();   // 粗さ1の半球に引き伸ばす
+    double lensq = vh.x * vh.x + vh.y * vh.y;
+    Vec3 t1 = lensq > 0 ? Vec3(-vh.y, vh.x, 0) / std::sqrt(lensq) : Vec3(1, 0, 0);
+    Vec3 t2 = vh.cross(t1);
+    double r = std::sqrt(u1), phi = 2.0 * PI * u2;
+    double p1 = r * std::cos(phi), p2 = r * std::sin(phi);
+    double s = 0.5 * (1.0 + vh.z);
+    p2 = (1.0 - s) * std::sqrt(std::max(0.0, 1.0 - p1 * p1)) + s * p2;   // 見えている側に寄せる
+    Vec3 nh = t1 * p1 + t2 * p2 + vh * std::sqrt(std::max(0.0, 1.0 - p1 * p1 - p2 * p2));
+    return Vec3(alpha * nh.x, alpha * nh.y, std::max(1e-6, nh.z)).normalize();   // 元の粗さに戻す
+}
+
 // 光源の方向に何もなければ true（影の判定）
 bool visible(const BVH& bvh, const Vec3& p, const Vec3& dir) {
     return !bvh.occluded({p, dir});
@@ -550,12 +586,25 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
             r = {rec.pos + offset, next_dir};
             specular_path = true;
         }
-        // 2. 金属反射（金のビーズ鎖など）
+        // 2. 金属反射（金のビーズ鎖など）：GGX マイクロファセット + VNDF サンプリング
         else if (mat.metallic > rng.next()) {
-            Vec3 reflected = reflect(unit_d, n);
-            Vec3 next_dir = (reflected + rng.in_unit_sphere() * mat.roughness).normalize();
+            double alpha = std::max(1e-3, mat.roughness * mat.roughness);   // 見た目の粗さ → GGX の α（よく使う2乗の対応）
+            Vec3 t, b;
+            onb(n, t, b);
+            Vec3 wo_l((-unit_d).dot(t), (-unit_d).dot(b), (-unit_d).dot(n));
+            if (wo_l.z <= 0.0) wo_l.z = 1e-4;   // スムーズ法線の裏から見ている（輪郭付近）→ ほぼ真横として扱う
+            wo_l = wo_l.normalize();
+            Vec3 m_l = sample_ggx_vndf(wo_l, alpha, rng.next(), rng.next());
+            Vec3 wi_l = reflect(-wo_l, m_l);
+            if (wi_l.z <= 0.0) break;            // 微小面で反射して下向き → 表面に遮られる（エネルギーが少し減る）
+            Vec3 next_dir = (t * wi_l.x + b * wi_l.y + n * wi_l.z).normalize();
             if (next_dir.dot(gn) <= 0) break;
-            throughput = throughput * mat.color;
+            // 重み = F(wi·m) · G2 / G1(wo)（VNDF で引くと D と余弦と pdf が打ち消し合う）
+            double lo = smith_lambda(wo_l, alpha), li = smith_lambda(wi_l, alpha);
+            double g2_over_g1 = (1.0 + lo) / (1.0 + lo + li);
+            double f5 = std::pow(1.0 - std::clamp(wi_l.dot(m_l), 0.0, 1.0), 5.0);
+            Vec3 fresnel = mat.color + (Vec3(1.0) - mat.color) * f5;   // Schlick：F0 = 金属の色、斜めほど白っぽく
+            throughput = throughput * fresnel * g2_over_g1;
             r = {rec.pos + gn * 1e-4, next_dir};
             specular_path = true;
         }
