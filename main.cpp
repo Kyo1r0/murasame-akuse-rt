@@ -48,6 +48,9 @@ struct Material {
     double transmission = 0.0;
     double ior = 1.5;
     double clearcoat = 0.5;   // 表面のツヤ（エナメル感）の強さ
+    // 透過物の吸収（Beer–Lambert）。中を absorb_dist だけ進むと色がちょうど color になる
+    //   0 なら従来どおり「入るときに color を1回掛ける」
+    double absorb_dist = 0.0;
 };
 
 struct Triangle {
@@ -378,6 +381,10 @@ constexpr double ENV_KEY      = 6.5;   // キーライトの強さ
 constexpr double ENV_RIM      = 2.2;   // リムライトの強さ
 constexpr double EXPOSURE     = 1.25;  // 露出
 constexpr double SATURATION   = 1.10;  // 彩度（1.0 で無補正）
+// 宝石の中をこの距離進むと指定の色になる（0 で従来の「入るときに1回だけ色を掛ける」近似）
+//   宝石の厚みは 0.1 前後だが、屈折率 1.65 だと全反射で中を何往復もするので、光の道のりはその何倍にもなる
+//   小さくするほど濃く・赤寄りになる（緑が先に吸われるので、長い道のりほど赤が残る）
+constexpr double GEM_ABSORB_DIST = 1.2;
 // ===== イラスト風の見た目 =====
 // make ILLUST=0（または -DMURASAME_ILLUST=0）で写実寄りの計算に切り替えられる
 #ifndef MURASAME_ILLUST
@@ -491,6 +498,15 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
         Vec3 gn = front_face ? rec.geo_normal : -rec.geo_normal;
         Vec3 p_off = rec.pos + gn * 1e-4;
 
+        // 透過物の中を進んできた（裏から当たった）なら、進んだ距離ぶん吸収する（Beer–Lambert の法則）
+        //   T = exp(-σ_a · d)、σ_a = -ln(color) / absorb_dist
+        //   → 薄い縁は淡く、厚い所・中で何度も反射した光は濃く色づく（宝石らしい色の深さ）
+        if (mat.transmission > 0.0 && mat.absorb_dist > 0.0 && !front_face) {
+            double d = rec.t * r.d.length() / mat.absorb_dist;
+            auto tr = [d](double c) { return std::exp(std::log(std::max(c, 1e-6)) * d); };
+            throughput = throughput * Vec3(tr(mat.color.x), tr(mat.color.y), tr(mat.color.z));
+        }
+
         // 蝶の板：斜めの白い帯（表側だけ）
         if (ILLUST && depth == 0 && rec.group == 1 && n.dot(BF_N) > 0.0) {
             Vec3 q = rec.pos - BF_C;
@@ -528,8 +544,8 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
                 reflected = true;
             }
             next_dir = (next_dir + rng.in_unit_sphere() * (mat.roughness * 0.2)).normalize();
-            // 色が付くのは中に入るときだけ（出るときにも掛けると濃く濁る）
-            if (!reflected && front_face) throughput = throughput * mat.color;
+            // absorb_dist が無いときの近似：色が付くのは中に入るときだけ（出るときにも掛けると濃く濁る）
+            if (!reflected && front_face && mat.absorb_dist <= 0.0) throughput = throughput * mat.color;
             Vec3 offset = (next_dir.dot(gn) > 0 ? gn : -gn) * 1e-4;
             r = {rec.pos + offset, next_dir};
             specular_path = true;
@@ -778,6 +794,7 @@ int main(int argc, char** argv) {
             // ピンクの宝石（透過）
             mat.color = srgb(245, 150, 200);
             mat.transmission = 0.92; mat.roughness = 0.03; mat.ior = 1.65;
+            mat.absorb_dist = GEM_ABSORB_DIST;
         } else if (has("Butterfly_Purple")) {
             // 蝶の本体：濃い紫のエナメル（不透明）
             mat.color = srgb(52, 28, 92);
