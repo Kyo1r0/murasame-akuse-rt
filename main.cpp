@@ -175,6 +175,8 @@ public:
     bool occluded(const Ray& r) const { HitRecord tmp; return traverse<false>(r, tmp, true, nullptr); }
     // hit と同じだが、調べたノード数・三角形数を数える（ヒートマップ用。通常の描画では使わない）
     bool hit_counted(const Ray& r, HitRecord& rec, TraversalStats& st) const { return traverse<true>(r, rec, false, &st); }
+    // occluded と同じだが数える（--heatmap=shadow 用）
+    bool occluded_counted(const Ray& r, TraversalStats& st) const { HitRecord tmp; return traverse<true>(r, tmp, true, &st); }
 
 private:
     static constexpr int SAH_BINS = 16;
@@ -628,29 +630,58 @@ Vec3 heat_color(double t) {
                 stops[i][2] + (stops[i + 1][2] - stops[i][2]) * f) / 255.0;
 }
 
-// --heatmap: カメラからの1本目のレイで、BVH のノードを何個調べたかを色にする
+// --heatmap: カメラからのレイで BVH をどれだけ調べたかを色にする
 //   SAH や近い子優先の効果、「どこが重いか」（細い鎖が重なる所、蝶のふち など）が目で見える
 //   参考: PBRT v4 7.3, Aila & Laine "Understanding the Efficiency of Ray Traversal on GPUs" (2009)
-int render_heatmap(const BVH& bvh, int W, int H, int SPP, bool ICON, const Vec3& cam_pos,
+// 何を数えるか（--heatmap=名前 で選ぶ）
+enum class HeatMetric {
+    Nodes,    // 1本目のレイで箱の判定をしたノード数（既定。--heatmap / --heatmap=nodes）
+    Tris,     // 1本目のレイで交差判定をした三角形の数（--heatmap=tris）
+    Shadow,   // 1本目 + 当たった点からキー/リムへの影レイ2本のノード数の合計（--heatmap=shadow）
+};
+
+bool parse_heat_metric(const std::string& name, HeatMetric& m) {
+    if (name == "nodes") m = HeatMetric::Nodes;
+    else if (name == "tris") m = HeatMetric::Tris;
+    else if (name == "shadow") m = HeatMetric::Shadow;
+    else return false;
+    return true;
+}
+
+int render_heatmap(const BVH& bvh, int W, int H, int SPP, bool ICON, HeatMetric metric, const Vec3& cam_pos,
                    const Vec3& forward, const Vec3& right, const Vec3& up, double half_w, double half_h,
                    const std::string& out_path, double t_render) {
     int spp = std::max(1, SPP);
-    std::vector<double> cost((size_t)W * H, 0.0), tri_cost((size_t)W * H, 0.0);
-    std::cout << "Heatmap " << W << "x" << H << " (" << spp << " rays/pixel)..." << std::endl;
+    // cost = 色にする値、nodes/tris/shadow = 表示用の内訳（1レイあたり）
+    std::vector<double> cost((size_t)W * H, 0.0), node_cost((size_t)W * H, 0.0),
+                        tri_cost((size_t)W * H, 0.0), shadow_cost((size_t)W * H, 0.0);
+    const char* metric_name = metric == HeatMetric::Tris ? "tris" : (metric == HeatMetric::Shadow ? "shadow" : "nodes");
+    std::cout << "Heatmap[" << metric_name << "] " << W << "x" << H << " (" << spp << " rays/pixel)..." << std::endl;
     #pragma omp parallel for schedule(dynamic, 1)
     for (int y = 0; y < H; ++y) {
         RNG rng(1337 + (uint64_t)y * 9973);
         for (int x = 0; x < W; ++x) {
-            TraversalStats st;
+            TraversalStats st, sh;   // st = 1本目、sh = 影レイ
             for (int s = 0; s < spp; ++s) {
                 double u = ((x + rng.next()) / W * 2.0 - 1.0) * half_w;
                 double v = ((1.0 - (y + rng.next()) / H) * 2.0 - 1.0) * half_h;
                 Vec3 dir = (forward + right * u + up * v).normalize();
                 HitRecord rec;
-                bvh.hit_counted({cam_pos, dir}, rec, st);
+                bool hit = bvh.hit_counted({cam_pos, dir}, rec, st);
+                if (metric == HeatMetric::Shadow && hit) {
+                    // trace の拡散面と同じく、面の表側に少し浮かせた点からキー/リムの方向へ影レイを出す
+                    Vec3 gn = dir.dot(rec.geo_normal) < 0 ? rec.geo_normal : -rec.geo_normal;
+                    Vec3 p_off = rec.pos + gn * 1e-4;
+                    bvh.occluded_counted({p_off, KEY_DIR}, sh);
+                    bvh.occluded_counted({p_off, RIM_DIR}, sh);
+                }
             }
-            cost[(size_t)y * W + x] = (double)st.nodes / spp;
-            tri_cost[(size_t)y * W + x] = (double)st.tris / spp;
+            size_t i = (size_t)y * W + x;
+            node_cost[i]   = (double)st.nodes / spp;
+            tri_cost[i]    = (double)st.tris / spp;
+            shadow_cost[i] = (double)sh.nodes / spp;
+            cost[i] = metric == HeatMetric::Tris ? tri_cost[i]
+                    : metric == HeatMetric::Shadow ? node_cost[i] + shadow_cost[i] : node_cost[i];
         }
     }
     // 色の目盛り：一部の極端なピクセルに引っ張られないよう、上位 1% の値を「黄色」に合わせる
@@ -658,8 +689,11 @@ int render_heatmap(const BVH& bvh, int W, int H, int SPP, bool ICON, const Vec3&
     size_t k = std::min(sorted.size() - 1, (size_t)(sorted.size() * 0.99));
     std::nth_element(sorted.begin(), sorted.begin() + k, sorted.end());
     double scale = std::max(1.0, sorted[k]);
-    double sum = 0, sum_t = 0, mx = 0;
-    for (size_t i = 0; i < cost.size(); ++i) { sum += cost[i]; sum_t += tri_cost[i]; mx = std::max(mx, cost[i]); }
+    double sum = 0, sum_n = 0, sum_t = 0, sum_s = 0, mx = 0;
+    for (size_t i = 0; i < cost.size(); ++i) {
+        sum += cost[i]; sum_n += node_cost[i]; sum_t += tri_cost[i]; sum_s += shadow_cost[i];
+        mx = std::max(mx, cost[i]);
+    }
 
     std::vector<unsigned char> img((size_t)W * H * 3);
     for (size_t i = 0; i < cost.size(); ++i) {
@@ -671,14 +705,25 @@ int render_heatmap(const BVH& bvh, int W, int H, int SPP, bool ICON, const Vec3&
     std::time_t now = std::time(nullptr);
     char stamp[32];
     std::strftime(stamp, sizeof(stamp), "%Y-%m-%d-%H%M%S", std::localtime(&now));
+    // 既定（nodes）の名前は従来どおり。ほかは -heatmap-tris / -heatmap-shadow
+    std::string suffix = metric == HeatMetric::Nodes ? "-heatmap.png" : std::string("-heatmap-") + metric_name + ".png";
     std::string out_name = !out_path.empty() ? out_path
-                         : std::string(stamp) + (ICON ? "-murasame-icon-heatmap.png" : "-murasame-heatmap.png");
+                         : std::string(stamp) + (ICON ? "-murasame-icon" : "-murasame") + suffix;
     if (!stbi_write_png(out_name.c_str(), W, H, 3, img.data(), W * 3)) {
         std::cerr << "PNG の書き出しに失敗しました: " << out_name << std::endl;
         return 1;
     }
-    std::printf("Heatmap: 1レイあたり ノード 平均 %.1f / 最大 %.1f、三角形 平均 %.1f（黄色 = %.0f ノード以上）\n",
-                sum / cost.size(), mx, sum_t / cost.size(), scale);
+    double n = (double)cost.size();
+    if (metric == HeatMetric::Nodes) {
+        std::printf("Heatmap: 1レイあたり ノード 平均 %.1f / 最大 %.1f、三角形 平均 %.1f（黄色 = %.0f ノード以上）\n",
+                    sum / n, mx, sum_t / n, scale);
+    } else if (metric == HeatMetric::Tris) {
+        std::printf("Heatmap[tris]: 1レイあたり 三角形 平均 %.1f / 最大 %.1f、ノード 平均 %.1f（黄色 = %.0f 三角形以上）\n",
+                    sum / n, mx, sum_n / n, scale);
+    } else {
+        std::printf("Heatmap[shadow]: 1ピクセルあたり ノード 平均 %.1f（1本目 %.1f + 影レイ2本 %.1f）/ 最大 %.1f（黄色 = %.0f ノード以上）\n",
+                    sum / n, sum_n / n, sum_s / n, mx, scale);
+    }
     std::cout << "Saved " << out_name << "! (" << omp_get_wtime() - t_render << " s)" << std::endl;
     return 0;
 }
@@ -695,9 +740,11 @@ int main(int argc, char** argv) {
     //       ./render 512 1024 1024 icon  … SNSアイコン（日時-murasame-icon.png）
     //       ./render 64 512 512 icon -o test.png  … 出力ファイル名を指定（-o はどの位置に書いてもよい）
     //       ./render 4 512 512 icon --heatmap     … BVH 走査コストのヒートマップ（日時-murasame-icon-heatmap.png）
+    //       ./render 4 512 512 icon --heatmap=tris   … 三角形の判定数で色付け（=shadow で影レイ込みのノード数）
     // -o などのオプションを先に取り除き、残りを従来どおり位置で解釈する（既存の引数の意味は変えない）
     std::string out_path;   // 空なら従来どおり日時から名前を作る
     bool HEATMAP = false;   // --heatmap: 色の代わりに「1本目のレイで BVH を何ノード調べたか」を描く（デバッグ用）
+    HeatMetric heat_metric = HeatMetric::Nodes;   // --heatmap=tris / --heatmap=shadow で数えるものを変える
     std::vector<std::string> args;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -709,6 +756,12 @@ int main(int argc, char** argv) {
             out_path = argv[++i];
         } else if (a == "--heatmap") {
             HEATMAP = true;
+        } else if (a.rfind("--heatmap=", 0) == 0) {
+            HEATMAP = true;
+            if (!parse_heat_metric(a.substr(10), heat_metric)) {
+                std::cerr << "--heatmap= のあとは nodes / tris / shadow のどれかにしてください: " << a << std::endl;
+                return 1;
+            }
         } else {
             args.push_back(a);
         }
@@ -886,7 +939,7 @@ int main(int argc, char** argv) {
 
     std::vector<unsigned char> img((size_t)W * H * 3);
 
-    if (HEATMAP) return render_heatmap(bvh, W, H, SPP, ICON, cam_pos, forward, right, up, half_w, half_h,
+    if (HEATMAP) return render_heatmap(bvh, W, H, SPP, ICON, heat_metric, cam_pos, forward, right, up, half_w, half_h,
                                        out_path, t_render);
 
     std::cout << "Rendering " << W << "x" << H << " (" << SPP << " spp) with "
