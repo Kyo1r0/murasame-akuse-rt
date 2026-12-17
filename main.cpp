@@ -87,6 +87,7 @@ struct HitRecord {
     int mat_id = 0;
     int group = 0;
     int obj = -1;
+    int prim = -1;   // 当たった三角形の番号（bvh.tris の添字。--heatmap=bloat 用）
 };
 
 // Möller–Trumbore 法による高速レイ・三角形交差判定
@@ -293,6 +294,7 @@ private:
                 if constexpr (COUNT) st->tris += node.count;
                 for (int i = 0; i < node.count; ++i) {
                     if (intersect_triangle(r, tris[node.start + i], rec.t, rec)) {
+                        rec.prim = node.start + i;
                         found = true;
                         if (any_hit) return true;
                     }
@@ -311,6 +313,70 @@ private:
         return found;
     }
 };
+
+// --bvh-stats: BVH の「質」を数字で見る
+//   SAH コスト = 「ランダムなレイが根の箱に当たったとき、平均で何回の判定（ノード + 三角形）をしそうか」の見積もり
+//     = Σ_内部ノード SA(n)/SA(根)·C_trav + Σ_葉 SA(l)/SA(根)·(三角形数)
+//   三角形の「箱のムダ」= 三角形の AABB の表面積 ÷ (三角形の面積の2倍)。軸に沿った平らな三角形なら 1、
+//     斜めに細長いほど大きくなる（箱の中身がスカスカ → レイが箱には当たるのに三角形には当たらない）
+//   参考: PBRT v4 7.3.2, Aila, Karras & Laine "On Quality Metrics of Bounding Volume Hierarchies" (HPG 2013)
+inline double triangle_bloat(const Triangle& t) {
+    AABB b; b.expand(t.v0); b.expand(t.v1); b.expand(t.v2);
+    double tri_area = (t.v1 - t.v0).cross(t.v2 - t.v0).length() * 0.5;
+    return tri_area > 0 ? surface_area(b) / (2.0 * tri_area) : 1e9;
+}
+
+void print_bvh_stats(const BVH& bvh, const std::vector<std::string>& mat_names) {
+    const auto& nodes = bvh.nodes;
+    double root_sa = surface_area(nodes[0].box);
+    double sah = 0.0;
+    int leaves = 0, leaf_tris = 0, max_leaf = 0;
+    int hist[9] = {0};   // 葉の三角形数の分布（8以上はまとめる）
+    for (const auto& n : nodes) {
+        double w = root_sa > 0 ? surface_area(n.box) / root_sa : 0.0;
+        if (n.count > 0) {
+            sah += w * n.count;
+            ++leaves; leaf_tris += n.count; max_leaf = std::max(max_leaf, n.count);
+            hist[std::min(n.count, 8)]++;
+        } else {
+            sah += w * 1.0;   // COST_TRAVERSE と同じ 1
+        }
+    }
+    std::printf("BVH stats: ノード %zu（葉 %d）、深さ %d、葉の三角形 平均 %.2f / 最大 %d\n",
+                nodes.size(), leaves, bvh.max_depth, leaves ? (double)leaf_tris / leaves : 0.0, max_leaf);
+    std::printf("  葉の三角形数の分布:");
+    for (int i = 1; i <= 8; ++i) std::printf(" %d%s:%d", i, i == 8 ? "+" : "", hist[i]);
+    std::printf("\n  SAH コスト（小さいほど良い）: %.2f\n", sah);
+
+    // マテリアルごとに「箱のムダ」を集計
+    struct Acc { int n = 0, bad = 0; double box_sa = 0, tri_sa = 0; std::vector<double> ratios; };
+    std::vector<Acc> acc(std::max<size_t>(1, mat_names.size()));
+    std::vector<double> all;
+    for (const auto& t : bvh.tris) {
+        AABB b; b.expand(t.v0); b.expand(t.v1); b.expand(t.v2);
+        double tri_area = (t.v1 - t.v0).cross(t.v2 - t.v0).length() * 0.5;
+        double bsa = surface_area(b);
+        double ratio = triangle_bloat(t);
+        Acc& a = acc[std::min((size_t)t.mat_id, acc.size() - 1)];
+        a.n++; a.box_sa += bsa; a.tri_sa += 2.0 * tri_area; a.ratios.push_back(ratio);
+        if (ratio > 10.0) a.bad++;
+        all.push_back(ratio);
+    }
+    auto median = [](std::vector<double> v) {
+        if (v.empty()) return 0.0;
+        std::nth_element(v.begin(), v.begin() + v.size() / 2, v.end());
+        return v[v.size() / 2];
+    };
+    std::printf("  三角形の箱のムダ（AABB 表面積 ÷ 三角形面積×2、1 が理想）: 中央値 %.2f\n", median(all));
+    std::printf("  %-28s %7s %8s %8s %10s\n", "material", "tris", "median", ">10x", "box/area");
+    for (size_t m = 0; m < acc.size(); ++m) {
+        const Acc& a = acc[m];
+        if (a.n == 0) continue;
+        std::string name = m < mat_names.size() ? mat_names[m] : "(default)";
+        std::printf("  %-28s %7d %8.2f %8d %10.2f\n", name.c_str(), a.n, median(a.ratios), a.bad,
+                    a.tri_sa > 0 ? a.box_sa / a.tri_sa : 0.0);
+    }
+}
 
 // 乱数ユーティリティ
 struct RNG {
@@ -638,12 +704,14 @@ enum class HeatMetric {
     Nodes,    // 1本目のレイで箱の判定をしたノード数（既定。--heatmap / --heatmap=nodes）
     Tris,     // 1本目のレイで交差判定をした三角形の数（--heatmap=tris）
     Shadow,   // 1本目 + 当たった点からキー/リムへの影レイ2本のノード数の合計（--heatmap=shadow）
+    Bloat,    // 1本目に当たった三角形の「箱のムダ」(AABB 表面積 ÷ 面積×2) の log2（--heatmap=bloat）
 };
 
 bool parse_heat_metric(const std::string& name, HeatMetric& m) {
     if (name == "nodes") m = HeatMetric::Nodes;
     else if (name == "tris") m = HeatMetric::Tris;
     else if (name == "shadow") m = HeatMetric::Shadow;
+    else if (name == "bloat") m = HeatMetric::Bloat;
     else return false;
     return true;
 }
@@ -655,7 +723,10 @@ int render_heatmap(const BVH& bvh, int W, int H, int SPP, bool ICON, HeatMetric 
     // cost = 色にする値、nodes/tris/shadow = 表示用の内訳（1レイあたり）
     std::vector<double> cost((size_t)W * H, 0.0), node_cost((size_t)W * H, 0.0),
                         tri_cost((size_t)W * H, 0.0), shadow_cost((size_t)W * H, 0.0);
-    const char* metric_name = metric == HeatMetric::Tris ? "tris" : (metric == HeatMetric::Shadow ? "shadow" : "nodes");
+    const char* metric_name = metric == HeatMetric::Tris ? "tris" : metric == HeatMetric::Shadow ? "shadow"
+                            : metric == HeatMetric::Bloat ? "bloat" : "nodes";
+    std::vector<double> bloat_sum((size_t)W * H, 0.0);
+    std::vector<int> bloat_n((size_t)W * H, 0);
     std::cout << "Heatmap[" << metric_name << "] " << W << "x" << H << " (" << spp << " rays/pixel)..." << std::endl;
     #pragma omp parallel for schedule(dynamic, 1)
     for (int y = 0; y < H; ++y) {
@@ -668,6 +739,11 @@ int render_heatmap(const BVH& bvh, int W, int H, int SPP, bool ICON, HeatMetric 
                 Vec3 dir = (forward + right * u + up * v).normalize();
                 HitRecord rec;
                 bool hit = bvh.hit_counted({cam_pos, dir}, rec, st);
+                if (metric == HeatMetric::Bloat && hit && rec.prim >= 0) {
+                    size_t i = (size_t)y * W + x;
+                    bloat_sum[i] += std::log2(std::max(1.0, triangle_bloat(bvh.tris[rec.prim])));
+                    bloat_n[i]++;
+                }
                 if (metric == HeatMetric::Shadow && hit) {
                     // trace の拡散面と同じく、面の表側に少し浮かせた点からキー/リムの方向へ影レイを出す
                     Vec3 gn = dir.dot(rec.geo_normal) < 0 ? rec.geo_normal : -rec.geo_normal;
@@ -680,7 +756,8 @@ int render_heatmap(const BVH& bvh, int W, int H, int SPP, bool ICON, HeatMetric 
             node_cost[i]   = (double)st.nodes / spp;
             tri_cost[i]    = (double)st.tris / spp;
             shadow_cost[i] = (double)sh.nodes / spp;
-            cost[i] = metric == HeatMetric::Tris ? tri_cost[i]
+            cost[i] = metric == HeatMetric::Bloat ? (bloat_n[i] ? bloat_sum[i] / bloat_n[i] : 0.0)
+                    : metric == HeatMetric::Tris ? tri_cost[i]
                     : metric == HeatMetric::Shadow ? node_cost[i] + shadow_cost[i] : node_cost[i];
         }
     }
@@ -689,6 +766,7 @@ int render_heatmap(const BVH& bvh, int W, int H, int SPP, bool ICON, HeatMetric 
     size_t k = std::min(sorted.size() - 1, (size_t)(sorted.size() * 0.99));
     std::nth_element(sorted.begin(), sorted.begin() + k, sorted.end());
     double scale = std::max(1.0, sorted[k]);
+    if (metric == HeatMetric::Bloat) scale = 6.0;   // 固定の目盛り: 紫 = 1倍、黄 = 64倍（2^6）以上
     double sum = 0, sum_n = 0, sum_t = 0, sum_s = 0, mx = 0;
     for (size_t i = 0; i < cost.size(); ++i) {
         sum += cost[i]; sum_n += node_cost[i]; sum_t += tri_cost[i]; sum_s += shadow_cost[i];
@@ -720,6 +798,12 @@ int render_heatmap(const BVH& bvh, int W, int H, int SPP, bool ICON, HeatMetric 
     } else if (metric == HeatMetric::Tris) {
         std::printf("Heatmap[tris]: 1レイあたり 三角形 平均 %.1f / 最大 %.1f、ノード 平均 %.1f（黄色 = %.0f 三角形以上）\n",
                     sum / n, mx, sum_n / n, scale);
+    } else if (metric == HeatMetric::Bloat) {
+        double bs = 0; int bn = 0;   // モデルに当たったピクセルだけで平均（背景は数えない）
+        for (size_t i = 0; i < cost.size(); ++i) if (bloat_n[i]) { bs += cost[i]; ++bn; }
+        double avg = bn ? bs / bn : 0.0;
+        std::printf("Heatmap[bloat]: 当たった三角形の箱のムダ log2 平均 %.2f（%.1f 倍相当、モデルの上だけ）/ 黄色 = 64 倍以上\n",
+                    avg, std::pow(2.0, avg));
     } else {
         std::printf("Heatmap[shadow]: 1ピクセルあたり ノード 平均 %.1f（1本目 %.1f + 影レイ2本 %.1f）/ 最大 %.1f（黄色 = %.0f ノード以上）\n",
                     sum / n, sum_n / n, sum_s / n, mx, scale);
@@ -741,10 +825,13 @@ int main(int argc, char** argv) {
     //       ./render 64 512 512 icon -o test.png  … 出力ファイル名を指定（-o はどの位置に書いてもよい）
     //       ./render 4 512 512 icon --heatmap     … BVH 走査コストのヒートマップ（日時-murasame-icon-heatmap.png）
     //       ./render 4 512 512 icon --heatmap=tris   … 三角形の判定数で色付け（=shadow で影レイ込みのノード数）
+    //       ./render 8 256 256 icon --bvh-stats      … BVH の質（SAH コスト・葉の大きさ・三角形の箱のムダ）を表示
+    //       ./render 4 256 256 icon --heatmap=bloat  … 当たった三角形の「箱のムダ」を色にする
     // -o などのオプションを先に取り除き、残りを従来どおり位置で解釈する（既存の引数の意味は変えない）
     std::string out_path;   // 空なら従来どおり日時から名前を作る
     bool HEATMAP = false;   // --heatmap: 色の代わりに「1本目のレイで BVH を何ノード調べたか」を描く（デバッグ用）
     HeatMetric heat_metric = HeatMetric::Nodes;   // --heatmap=tris / --heatmap=shadow で数えるものを変える
+    bool BVH_STATS = false; // --bvh-stats: BVH を作ったあとに統計を表示（描画はいつもどおり行う）
     std::vector<std::string> args;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -756,10 +843,12 @@ int main(int argc, char** argv) {
             out_path = argv[++i];
         } else if (a == "--heatmap") {
             HEATMAP = true;
+        } else if (a == "--bvh-stats") {
+            BVH_STATS = true;
         } else if (a.rfind("--heatmap=", 0) == 0) {
             HEATMAP = true;
             if (!parse_heat_metric(a.substr(10), heat_metric)) {
-                std::cerr << "--heatmap= のあとは nodes / tris / shadow のどれかにしてください: " << a << std::endl;
+                std::cerr << "--heatmap= のあとは nodes / tris / shadow / bloat のどれかにしてください: " << a << std::endl;
                 return 1;
             }
         } else {
@@ -908,6 +997,11 @@ int main(int argc, char** argv) {
     if (bvh.max_depth >= BVH::STACK_SIZE) {
         std::cerr << "BVH が深すぎます（" << bvh.max_depth << "）。STACK_SIZE を増やしてください" << std::endl;
         return 1;
+    }
+    if (BVH_STATS) {
+        std::vector<std::string> mat_names;
+        for (const auto& m : obj_mats) mat_names.push_back(m.name);
+        print_bvh_stats(bvh, mat_names);
     }
     double t_render = omp_get_wtime();
 
