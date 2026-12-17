@@ -570,6 +570,72 @@ constexpr int    ICON_BG[3] = {204, 230, 199}; // 背景色 sRGB（ムラサメ�
 constexpr CamParams ICON_CAM = {ICON_YAW_DEG, ICON_PITCH_DEG, ICON_ROLL_DEG, ICON_MARGIN,
                                 ICON_FOV_DEG, 0.0, ICON_SHIFT_Y, ICON_FRAME_BUTTERFLY};
 
+// --camera ファイル名: カメラ（構図）を key=value 形式のテキストで上書きする
+//   書いたキーだけが変わり、書かなかったキーは通常 / アイコンの既定値のまま。# から行末まではコメント
+//   例（cameras/example.txt）:
+//     yaw = 30        # 左右の振り（度）
+//     pitch = 10
+//     fov = 24
+//     frame = butterfly   # butterfly（蝶だけに合わせる）か all（全体）
+// 読めたら true。おかしな行があれば理由を表示して false
+bool load_camera_file(const std::string& path, CamParams& cp) {
+    std::ifstream in(path);
+    if (!in) { std::cerr << "カメラ設定ファイルを開けません: " << path << std::endl; return false; }
+    auto trim = [](std::string t) {
+        size_t a = t.find_first_not_of(" \t\r"), b = t.find_last_not_of(" \t\r");
+        return a == std::string::npos ? std::string() : t.substr(a, b - a + 1);
+    };
+    std::string line;
+    int lineno = 0;
+    while (std::getline(in, line)) {
+        ++lineno;
+        size_t hash = line.find('#');
+        if (hash != std::string::npos) line = line.substr(0, hash);
+        line = trim(line);
+        if (line.empty()) continue;
+        size_t eq = line.find('=');
+        if (eq == std::string::npos) {
+            std::cerr << path << ":" << lineno << ": 「キー = 値」の形になっていません: " << line << std::endl;
+            return false;
+        }
+        std::string key = trim(line.substr(0, eq)), val = trim(line.substr(eq + 1));
+        if (key == "frame") {
+            if (val == "butterfly") cp.frame_butterfly = true;
+            else if (val == "all") cp.frame_butterfly = false;
+            else { std::cerr << path << ":" << lineno << ": frame は butterfly か all です: " << val << std::endl; return false; }
+            continue;
+        }
+        char* endp = nullptr;
+        double v = std::strtod(val.c_str(), &endp);
+        if (val.empty() || *endp != '\0') {
+            std::cerr << path << ":" << lineno << ": 数値として読めません: " << key << " = " << val << std::endl;
+            return false;
+        }
+        if      (key == "yaw")     cp.yaw_deg = v;
+        else if (key == "pitch")   cp.pitch_deg = v;
+        else if (key == "roll")    cp.roll_deg = v;
+        else if (key == "margin")  cp.margin = v;
+        else if (key == "fov")     cp.fov_deg = v;
+        else if (key == "shift_x") cp.shift_x = v;
+        else if (key == "shift_y") cp.shift_y = v;
+        else {
+            std::cerr << path << ":" << lineno << ": 知らないキーです: " << key
+                      << "（使えるのは yaw pitch roll margin fov shift_x shift_y frame）" << std::endl;
+            return false;
+        }
+    }
+    if (cp.fov_deg <= 0.0 || cp.fov_deg >= 180.0) { std::cerr << "fov は 0〜180 度の間にしてください" << std::endl; return false; }
+    if (cp.margin <= 0.0) { std::cerr << "margin は正の数にしてください" << std::endl; return false; }
+    return true;
+}
+
+// 今のカメラ設定を、--camera でそのまま読める形で表示する（構図を調整するときの出発点に）
+void print_camera(const CamParams& cp) {
+    std::printf("Camera: yaw=%g pitch=%g roll=%g margin=%g fov=%g shift_x=%g shift_y=%g frame=%s\n",
+                cp.yaw_deg, cp.pitch_deg, cp.roll_deg, cp.margin, cp.fov_deg, cp.shift_x, cp.shift_y,
+                cp.frame_butterfly ? "butterfly" : "all");
+}
+
 inline Vec3 orient(const Vec3& p) {
     return FIX_ORIENTATION ? Vec3(p.x, -p.z, p.y) : p;
 }
@@ -924,11 +990,13 @@ int main(int argc, char** argv) {
     //       ./render 8 256 256 icon --bvh-stats      … BVH の質（SAH コスト・葉の大きさ・三角形の箱のムダ）を表示
     //       ./render 4 256 256 icon --heatmap=bloat  … 当たった三角形の「箱のムダ」を色にする
     //       ./render 4 256 256 icon --heatmap --heatmap-scale=130  … 黄色の値を固定（変更前後を同じ目盛りで比べる）
+    //       ./render 64 512 512 icon --camera cameras/example.txt … カメラ（構図）を key=value のファイルで上書き
     //       ./render 64 512 512 icon --presplit      … 細長い三角形を箱ごと分けてから BVH を作る（=8 と同じ。--presplit=4 など）
     // -o などのオプションを先に取り除き、残りを従来どおり位置で解釈する（既存の引数の意味は変えない）
     std::string out_path;   // 空なら従来どおり日時から名前を作る
     bool HEATMAP = false;   // --heatmap: 色の代わりに「1本目のレイで BVH を何ノード調べたか」を描く（デバッグ用）
     HeatMetric heat_metric = HeatMetric::Nodes;   // --heatmap=tris / --heatmap=shadow で数えるものを変える
+    std::string camera_path;   // --camera ファイル名: カメラ設定（key=value）で構図を上書き
     double heat_scale = 0.0;   // --heatmap-scale=N: 黄色にする値を固定（0 = 上位 1% に自動で合わせる）
     bool BVH_STATS = false; // --bvh-stats: BVH を作ったあとに統計を表示（描画はいつもどおり行う）
     double PRESPLIT = 0.0;  // --presplit[=しきい値]: 箱のムダがしきい値を超える細長い三角形を BVH 構築前に箱ごと分ける（0 = しない）
@@ -943,6 +1011,12 @@ int main(int argc, char** argv) {
             out_path = argv[++i];
         } else if (a == "--heatmap") {
             HEATMAP = true;
+        } else if (a == "--camera") {
+            if (i + 1 >= argc) {
+                std::cerr << "--camera のあとに設定ファイル名を書いてください（例: --camera cameras/example.txt）" << std::endl;
+                return 1;
+            }
+            camera_path = argv[++i];
         } else if (a == "--presplit") {
             PRESPLIT = 8.0;
         } else if (a.rfind("--presplit=", 0) == 0) {
@@ -969,6 +1043,12 @@ int main(int argc, char** argv) {
     int W   = args.size() > 1 ? std::atoi(args[1].c_str()) : 800;
     int H   = args.size() > 2 ? std::atoi(args[2].c_str()) : 1200;
     bool ICON = args.size() > 3 && args[3] == "icon";
+    // カメラ設定は重い読み込みの前に読んでおく（書き間違いにすぐ気づけるように）
+    CamParams cp = ICON ? ICON_CAM : FULL_CAM;
+    if (!camera_path.empty()) {
+        if (!load_camera_file(camera_path, cp)) return 1;
+        print_camera(cp);
+    }
     double t_start = omp_get_wtime();   // 経過時間の内訳表示用
 
     tinyobj::ObjReaderConfig reader_config;
@@ -1119,7 +1199,7 @@ int main(int argc, char** argv) {
     double t_render = omp_get_wtime();
 
     // 指定の角度から、対象（蝶だけ or 全体）が画面に収まる距離にカメラを置く
-    const CamParams& cp = ICON ? ICON_CAM : FULL_CAM;
+    // （cp = カメラ設定。--camera があれば読み込み済み）
     const AABB& fb = (cp.frame_butterfly && butterfly_box.bmin.x < INF) ? butterfly_box : scene_box;
     Vec3 center = (fb.bmin + fb.bmax) * 0.5;
     Vec3 size = fb.bmax - fb.bmin;
