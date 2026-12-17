@@ -158,16 +158,79 @@ inline double surface_area(const AABB& b) {
     return 2.0 * (e.x * e.y + e.y * e.z + e.z * e.x);
 }
 
+// 三角形の「箱のムダ」= 三角形の AABB の表面積 ÷ (三角形の面積の2倍)。1 が理想、斜めに細長いほど大きい
+inline double triangle_area(const Triangle& t) { return (t.v1 - t.v0).cross(t.v2 - t.v0).length() * 0.5; }
+inline AABB triangle_box(const Triangle& t) { AABB b; b.expand(t.v0); b.expand(t.v1); b.expand(t.v2); return b; }
+inline double triangle_bloat(const Triangle& t) {
+    double a = triangle_area(t);
+    return a > 0 ? surface_area(triangle_box(t)) / (2.0 * a) : 1e9;
+}
+
+// 凸多角形の面積（三角形を箱で切り取った形に使う）
+inline double polygon_area(const std::vector<Vec3>& p) {
+    Vec3 acc(0);
+    for (size_t i = 1; i + 1 < p.size(); ++i) acc = acc + (p[i] - p[0]).cross(p[i + 1] - p[0]);
+    return acc.length() * 0.5;
+}
+
+// 凸多角形を「axis 軸の値 = pos」の平面で左右に切り分ける（Sutherland–Hodgman を平面1枚で）
+inline void split_polygon(const std::vector<Vec3>& poly, int axis, double pos,
+                          std::vector<Vec3>& left, std::vector<Vec3>& right) {
+    left.clear(); right.clear();
+    size_t n = poly.size();
+    for (size_t i = 0; i < n; ++i) {
+        const Vec3& a = poly[i];
+        const Vec3& b = poly[(i + 1) % n];
+        double da = a[axis] - pos, db = b[axis] - pos;
+        if (da <= 0) left.push_back(a);
+        if (da >= 0) right.push_back(a);
+        if ((da < 0 && db > 0) || (da > 0 && db < 0)) {
+            double t = da / (da - db);
+            Vec3 m = a + (b - a) * t;
+            // 誤差で平面から少しずれないように、切り口の座標は pos ちょうどにする
+            m = Vec3(axis == 0 ? pos : m.x, axis == 1 ? pos : m.y, axis == 2 ? pos : m.z);
+            left.push_back(m);
+            right.push_back(m);
+        }
+    }
+}
+
+// BVH の材料：三角形そのものではなく「三角形への参照 + その参照が受け持つ箱」
+//   ふつうは 1 三角形 = 1 参照（箱 = 三角形の箱）。--presplit では細長い三角形を箱ごと切り分けて、
+//   同じ三角形を指す「小さな箱の参照」を複数作る（三角形の形は変えない）
+struct PrimRef {
+    AABB box;
+    Vec3 c;     // ビン分けに使う代表点（分けていない参照は三角形の重心、分けた参照は箱の中心）
+    int tri;    // 元の三角形の番号
+};
+
 class BVH {
 public:
-    std::vector<Triangle> tris;
+    std::vector<Triangle> tris;   // 葉の順に並べた三角形（--presplit で分けた三角形は複数の葉に重複して入る）
     std::vector<BVHNode> nodes;
     int max_depth = 0;
+    size_t num_input_tris = 0;     // 元の三角形の数（重複を数えない）
+    std::vector<int> ref_tri;      // tris[i] が元の何番目の三角形か（--bvh-stats 用）
+    std::vector<AABB> ref_box;     // tris[i] の参照が受け持つ箱（分けていなければ三角形の箱）
 
-    void build(std::vector<Triangle>&& input_tris) {
-        tris = std::move(input_tris);
-        nodes.reserve(tris.size() * 2);
-        build_recursive(0, (int)tris.size(), 1);
+    // presplit > 0 なら、箱のムダがそれを超える三角形を事前に分割してから作る（Early Split Clipping）
+    void build(std::vector<Triangle>&& input_tris, double presplit = 0.0) {
+        std::vector<Triangle> src = std::move(input_tris);
+        num_input_tris = src.size();
+        refs.clear();
+        refs.reserve(src.size());
+        for (int i = 0; i < (int)src.size(); ++i) {
+            if (presplit > 0.0 && triangle_bloat(src[i]) > presplit) split_reference(src[i], i, presplit);
+            else refs.push_back({triangle_box(src[i]), src[i].centroid(), i});
+        }
+        nodes.clear();
+        nodes.reserve(refs.size() * 2);
+        build_recursive(0, (int)refs.size(), 1);
+        // 葉が直接三角形を持つように並べ替える（走査は今までどおり tris[node.start + i] を見るだけ）
+        tris.clear(); ref_tri.clear(); ref_box.clear();
+        tris.reserve(refs.size());
+        for (const auto& r : refs) { tris.push_back(src[r.tri]); ref_tri.push_back(r.tri); ref_box.push_back(r.box); }
+        refs.clear(); refs.shrink_to_fit();
     }
 
     // 一番手前の交差を探す
@@ -182,21 +245,47 @@ public:
 private:
     static constexpr int SAH_BINS = 16;
     static constexpr int MAX_LEAF = 4;
+    static constexpr int PRESPLIT_MAX_LEVEL = 8;   // 1 三角形あたり最大 2^8 = 256 個の参照まで
 public:
     static constexpr int STACK_SIZE = 128;
 private:
     static constexpr double COST_TRAVERSE = 1.0;   // ノード1つ調べるコスト（三角形1つを 1 とした相対値）
+    std::vector<PrimRef> refs;   // 構築中だけ使う
+
+    // 三角形を「箱のいちばん長い軸の真ん中」で切っていき、切り口ごとのぴったりした箱を参照として登録する
+    //   斜めに長さ L・幅 w の針のような三角形なら、半分に切るたびに長さが半分 → 箱のムダもほぼ半分になる
+    //   参考: Ernst & Greiner "Early Split Clipping for Bounding Volume Hierarchies" (2007)
+    void split_reference(const Triangle& t, int tri_index, double max_bloat) {
+        struct Item { std::vector<Vec3> poly; int level; };
+        std::vector<Item> stack;
+        stack.push_back({{t.v0, t.v1, t.v2}, 0});
+        std::vector<Vec3> l, r;
+        while (!stack.empty()) {
+            Item it = std::move(stack.back()); stack.pop_back();
+            AABB b;
+            for (const auto& p : it.poly) b.expand(p);
+            double area = polygon_area(it.poly);
+            double bloat = area > 0 ? surface_area(b) / (2.0 * area) : 1e9;
+            if (it.level >= PRESPLIT_MAX_LEVEL || bloat <= max_bloat || area <= 0) {
+                refs.push_back({b, (b.bmin + b.bmax) * 0.5, tri_index});
+                continue;
+            }
+            Vec3 e = b.bmax - b.bmin;
+            int axis = (e.x > e.y && e.x > e.z) ? 0 : (e.y > e.z ? 1 : 2);
+            split_polygon(it.poly, axis, (b.bmin[axis] + b.bmax[axis]) * 0.5, l, r);
+            if (l.size() >= 3) stack.push_back({l, it.level + 1});
+            if (r.size() >= 3) stack.push_back({r, it.level + 1});
+        }
+    }
 
     int build_recursive(int start, int end, int depth) {
         max_depth = std::max(max_depth, depth);
         int node_idx = (int)nodes.size();
         nodes.emplace_back();
-        AABB box, cbox;   // cbox = 重心の範囲（ビンの割り当てに使う）
+        AABB box, cbox;   // cbox = 代表点の範囲（ビンの割り当てに使う）
         for (int i = start; i < end; ++i) {
-            box.expand(tris[i].v0);
-            box.expand(tris[i].v1);
-            box.expand(tris[i].v2);
-            cbox.expand(tris[i].centroid());
+            box.expand(refs[i].box);
+            cbox.expand(refs[i].c);
         }
         nodes[node_idx].box = box;
         int count = end - start;
@@ -217,11 +306,9 @@ private:
             int bin_cnt[SAH_BINS] = {0};
             double scale = SAH_BINS / (hi - lo);
             for (int i = start; i < end; ++i) {
-                int b = std::min(SAH_BINS - 1, (int)((tris[i].centroid()[axis] - lo) * scale));
+                int b = std::min(SAH_BINS - 1, (int)((refs[i].c[axis] - lo) * scale));
                 bin_cnt[b]++;
-                bin_box[b].expand(tris[i].v0);
-                bin_box[b].expand(tris[i].v1);
-                bin_box[b].expand(tris[i].v2);
+                bin_box[b].expand(refs[i].box);
             }
             // 左から・右から累積して、境目 k（ビン 0..k が左）ごとの面積×個数を求める
             double left_area[SAH_BINS], right_area[SAH_BINS];
@@ -256,14 +343,14 @@ private:
             axis = best_axis;
             double lo = cbox.bmin[axis];
             double scale = SAH_BINS / (cbox.bmax[axis] - lo);
-            auto it = std::partition(tris.begin() + start, tris.begin() + end,
-                [&](const Triangle& t) {
-                    int b = std::min(SAH_BINS - 1, (int)((t.centroid()[axis] - lo) * scale));
+            auto it = std::partition(refs.begin() + start, refs.begin() + end,
+                [&](const PrimRef& pr) {
+                    int b = std::min(SAH_BINS - 1, (int)((pr.c[axis] - lo) * scale));
                     return b <= best_split;
                 });
-            mid = (int)(it - tris.begin());
+            mid = (int)(it - refs.begin());
         } else {
-            // 重心がすべて同じ点（縮退）→ 個数で半分に割る
+            // 代表点がすべて同じ点（縮退）→ 個数で半分に割る
             Vec3 extent = box.bmax - box.bmin;
             axis = (extent.x > extent.y && extent.x > extent.z) ? 0 : (extent.y > extent.z ? 1 : 2);
             mid = (start + end) / 2;
@@ -320,12 +407,7 @@ private:
 //   三角形の「箱のムダ」= 三角形の AABB の表面積 ÷ (三角形の面積の2倍)。軸に沿った平らな三角形なら 1、
 //     斜めに細長いほど大きくなる（箱の中身がスカスカ → レイが箱には当たるのに三角形には当たらない）
 //   参考: PBRT v4 7.3.2, Aila, Karras & Laine "On Quality Metrics of Bounding Volume Hierarchies" (HPG 2013)
-inline double triangle_bloat(const Triangle& t) {
-    AABB b; b.expand(t.v0); b.expand(t.v1); b.expand(t.v2);
-    double tri_area = (t.v1 - t.v0).cross(t.v2 - t.v0).length() * 0.5;
-    return tri_area > 0 ? surface_area(b) / (2.0 * tri_area) : 1e9;
-}
-
+//   --presplit で分けた三角形は「分けた箱の表面積の合計」で数える（分けた効果がこの数字に出る）
 void print_bvh_stats(const BVH& bvh, const std::vector<std::string>& mat_names) {
     const auto& nodes = bvh.nodes;
     double root_sa = surface_area(nodes[0].box);
@@ -348,15 +430,27 @@ void print_bvh_stats(const BVH& bvh, const std::vector<std::string>& mat_names) 
     for (int i = 1; i <= 8; ++i) std::printf(" %d%s:%d", i, i == 8 ? "+" : "", hist[i]);
     std::printf("\n  SAH コスト（小さいほど良い）: %.2f\n", sah);
 
+    if (bvh.tris.size() != bvh.num_input_tris)
+        std::printf("  参照の数: %zu（元の三角形 %zu、--presplit で %.2f 倍）\n", bvh.tris.size(), bvh.num_input_tris,
+                    (double)bvh.tris.size() / std::max<size_t>(1, bvh.num_input_tris));
+    // 元の三角形ごとに「その三角形を受け持つ箱の表面積の合計」を集める
+    std::vector<double> box_sa(bvh.num_input_tris, 0.0);
+    std::vector<int> first(bvh.num_input_tris, -1);   // 元の三角形 → tris の中の代表（どれか1つ）
+    for (size_t i = 0; i < bvh.tris.size(); ++i) {
+        int o = bvh.ref_tri[i];
+        box_sa[o] += surface_area(bvh.ref_box[i]);
+        if (first[o] < 0) first[o] = (int)i;
+    }
     // マテリアルごとに「箱のムダ」を集計
     struct Acc { int n = 0, bad = 0; double box_sa = 0, tri_sa = 0; std::vector<double> ratios; };
     std::vector<Acc> acc(std::max<size_t>(1, mat_names.size()));
     std::vector<double> all;
-    for (const auto& t : bvh.tris) {
-        AABB b; b.expand(t.v0); b.expand(t.v1); b.expand(t.v2);
-        double tri_area = (t.v1 - t.v0).cross(t.v2 - t.v0).length() * 0.5;
-        double bsa = surface_area(b);
-        double ratio = triangle_bloat(t);
+    for (size_t o = 0; o < bvh.num_input_tris; ++o) {
+        if (first[o] < 0) continue;
+        const Triangle& t = bvh.tris[first[o]];
+        double tri_area = triangle_area(t);
+        double bsa = box_sa[o];
+        double ratio = tri_area > 0 ? bsa / (2.0 * tri_area) : 1e9;
         Acc& a = acc[std::min((size_t)t.mat_id, acc.size() - 1)];
         a.n++; a.box_sa += bsa; a.tri_sa += 2.0 * tri_area; a.ratios.push_back(ratio);
         if (ratio > 10.0) a.bad++;
@@ -716,7 +810,8 @@ bool parse_heat_metric(const std::string& name, HeatMetric& m) {
     return true;
 }
 
-int render_heatmap(const BVH& bvh, int W, int H, int SPP, bool ICON, HeatMetric metric, const Vec3& cam_pos,
+int render_heatmap(const BVH& bvh, int W, int H, int SPP, bool ICON, HeatMetric metric, double fixed_scale,
+                   const Vec3& cam_pos,
                    const Vec3& forward, const Vec3& right, const Vec3& up, double half_w, double half_h,
                    const std::string& out_path, double t_render) {
     int spp = std::max(1, SPP);
@@ -767,6 +862,7 @@ int render_heatmap(const BVH& bvh, int W, int H, int SPP, bool ICON, HeatMetric 
     std::nth_element(sorted.begin(), sorted.begin() + k, sorted.end());
     double scale = std::max(1.0, sorted[k]);
     if (metric == HeatMetric::Bloat) scale = 6.0;   // 固定の目盛り: 紫 = 1倍、黄 = 64倍（2^6）以上
+    else if (fixed_scale > 0) scale = fixed_scale;  // --heatmap-scale=N: 2枚の画像を同じ目盛りで比べたいとき
     double sum = 0, sum_n = 0, sum_t = 0, sum_s = 0, mx = 0;
     for (size_t i = 0; i < cost.size(); ++i) {
         sum += cost[i]; sum_n += node_cost[i]; sum_t += tri_cost[i]; sum_s += shadow_cost[i];
@@ -827,11 +923,15 @@ int main(int argc, char** argv) {
     //       ./render 4 512 512 icon --heatmap=tris   … 三角形の判定数で色付け（=shadow で影レイ込みのノード数）
     //       ./render 8 256 256 icon --bvh-stats      … BVH の質（SAH コスト・葉の大きさ・三角形の箱のムダ）を表示
     //       ./render 4 256 256 icon --heatmap=bloat  … 当たった三角形の「箱のムダ」を色にする
+    //       ./render 4 256 256 icon --heatmap --heatmap-scale=130  … 黄色の値を固定（変更前後を同じ目盛りで比べる）
+    //       ./render 64 512 512 icon --presplit      … 細長い三角形を箱ごと分けてから BVH を作る（=8 と同じ。--presplit=4 など）
     // -o などのオプションを先に取り除き、残りを従来どおり位置で解釈する（既存の引数の意味は変えない）
     std::string out_path;   // 空なら従来どおり日時から名前を作る
     bool HEATMAP = false;   // --heatmap: 色の代わりに「1本目のレイで BVH を何ノード調べたか」を描く（デバッグ用）
     HeatMetric heat_metric = HeatMetric::Nodes;   // --heatmap=tris / --heatmap=shadow で数えるものを変える
+    double heat_scale = 0.0;   // --heatmap-scale=N: 黄色にする値を固定（0 = 上位 1% に自動で合わせる）
     bool BVH_STATS = false; // --bvh-stats: BVH を作ったあとに統計を表示（描画はいつもどおり行う）
+    double PRESPLIT = 0.0;  // --presplit[=しきい値]: 箱のムダがしきい値を超える細長い三角形を BVH 構築前に箱ごと分ける（0 = しない）
     std::vector<std::string> args;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -843,6 +943,16 @@ int main(int argc, char** argv) {
             out_path = argv[++i];
         } else if (a == "--heatmap") {
             HEATMAP = true;
+        } else if (a == "--presplit") {
+            PRESPLIT = 8.0;
+        } else if (a.rfind("--presplit=", 0) == 0) {
+            PRESPLIT = std::atof(a.c_str() + 11);
+            if (PRESPLIT < 1.0) {
+                std::cerr << "--presplit= のしきい値は 1 以上にしてください（例: --presplit=8）: " << a << std::endl;
+                return 1;
+            }
+        } else if (a.rfind("--heatmap-scale=", 0) == 0) {
+            heat_scale = std::atof(a.c_str() + 16);
         } else if (a == "--bvh-stats") {
             BVH_STATS = true;
         } else if (a.rfind("--heatmap=", 0) == 0) {
@@ -991,7 +1101,10 @@ int main(int argc, char** argv) {
     }
     BVH bvh;
     double t_build = omp_get_wtime();
-    bvh.build(std::move(tris));
+    bvh.build(std::move(tris), PRESPLIT);
+    if (PRESPLIT > 0.0)
+        std::cout << "Presplit (箱のムダ > " << PRESPLIT << "): " << bvh.num_input_tris << " triangles → "
+                  << bvh.tris.size() << " refs" << std::endl;
     std::cout << "BVH: " << bvh.nodes.size() << " nodes, depth " << bvh.max_depth << ", built in "
               << (int)((omp_get_wtime() - t_build) * 1000) << " ms" << std::endl;
     if (bvh.max_depth >= BVH::STACK_SIZE) {
@@ -1033,7 +1146,7 @@ int main(int argc, char** argv) {
 
     std::vector<unsigned char> img((size_t)W * H * 3);
 
-    if (HEATMAP) return render_heatmap(bvh, W, H, SPP, ICON, heat_metric, cam_pos, forward, right, up, half_w, half_h,
+    if (HEATMAP) return render_heatmap(bvh, W, H, SPP, ICON, heat_metric, heat_scale, cam_pos, forward, right, up, half_w, half_h,
                                        out_path, t_render);
 
     std::cout << "Rendering " << W << "x" << H << " (" << SPP << " spp) with "
