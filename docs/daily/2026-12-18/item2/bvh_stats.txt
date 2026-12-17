@@ -1,0 +1,10 @@
+BVH stats: ノード 32929（葉 16465）、深さ 24、葉の三角形 平均 2.18 / 最大 4
+  葉の三角形数の分布: 1:2010 2:10593 3:2784 4:1078 5:0 6:0 7:0 8+:0
+  SAH コスト（小さいほど良い）: 41.79
+  三角形の箱のムダ（AABB 表面積 ÷ 三角形面積×2、1 が理想）: 中央値 4.79
+  material                        tris   median     >10x   box/area
+  Mat_Bell_Purple                  104     3.45        0       3.39
+  Mat_Butterfly_Pink              7064    15.66     4964      13.72
+  Mat_Butterfly_Purple            5412    28.16     4870      38.51
+  Mat_Gem_Pink                      16     3.38        0       3.38
+  Mat_Tassel_Gold                23264     4.32        0       4.15
