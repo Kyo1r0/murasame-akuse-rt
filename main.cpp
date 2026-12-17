@@ -554,6 +554,9 @@ struct CamParams {
     double shift_x;      // 構図の左右（＋で被写体が左へ、−で右へ）。範囲の幅に対する割合
     double shift_y;      // 構図の上下（＋で被写体が下へ、−で上へ）。範囲の高さに対する割合
     bool   frame_butterfly;  // true=蝶だけに合わせる / false=全体（リボンの端まで）に合わせる
+    // 被写界深度（薄レンズ）。aperture = 0 ならピンホール（今までどおり、すべてにピントが合う）
+    double aperture = 0.0;   // レンズの半径（構図を合わせた範囲の大きさに対する割合。0.02 くらいから）
+    double focus = 0.0;      // ピントの位置：構図の中心から奥へのずれ（同じく大きさに対する割合。－で手前）
 };
 // 通常モード：参考画像のように、蝶とリボンの蝶結び・垂れた端まで入れた縦長の構図
 constexpr CamParams FULL_CAM = {18.0, 22.0, 0.0, 1.14, 32.0, 0.03, 0.0, false};
@@ -618,22 +621,38 @@ bool load_camera_file(const std::string& path, CamParams& cp) {
         else if (key == "fov")     cp.fov_deg = v;
         else if (key == "shift_x") cp.shift_x = v;
         else if (key == "shift_y") cp.shift_y = v;
+        else if (key == "aperture") cp.aperture = v;
+        else if (key == "focus")   cp.focus = v;
         else {
             std::cerr << path << ":" << lineno << ": 知らないキーです: " << key
-                      << "（使えるのは yaw pitch roll margin fov shift_x shift_y frame）" << std::endl;
+                      << "（使えるのは yaw pitch roll margin fov shift_x shift_y frame aperture focus）" << std::endl;
             return false;
         }
     }
     if (cp.fov_deg <= 0.0 || cp.fov_deg >= 180.0) { std::cerr << "fov は 0〜180 度の間にしてください" << std::endl; return false; }
     if (cp.margin <= 0.0) { std::cerr << "margin は正の数にしてください" << std::endl; return false; }
+    if (cp.aperture < 0.0) { std::cerr << "aperture は 0 以上にしてください" << std::endl; return false; }
     return true;
 }
 
 // 今のカメラ設定を、--camera でそのまま読める形で表示する（構図を調整するときの出発点に）
 void print_camera(const CamParams& cp) {
-    std::printf("Camera: yaw=%g pitch=%g roll=%g margin=%g fov=%g shift_x=%g shift_y=%g frame=%s\n",
+    std::printf("Camera: yaw=%g pitch=%g roll=%g margin=%g fov=%g shift_x=%g shift_y=%g frame=%s aperture=%g focus=%g\n",
                 cp.yaw_deg, cp.pitch_deg, cp.roll_deg, cp.margin, cp.fov_deg, cp.shift_x, cp.shift_y,
-                cp.frame_butterfly ? "butterfly" : "all");
+                cp.frame_butterfly ? "butterfly" : "all", cp.aperture, cp.focus);
+}
+
+// 正方形 [0,1)^2 の一様乱数を、単位円盤の一様な点に写す（Shirley & Chiu の同心円写像）
+//   「半径 = sqrt(u)」の極座標でもよいが、こちらは正方形の近い点が円盤でも近い点に写るので、
+//   層別サンプリングや低差異列と組み合わせたときに偏りが出にくい。参考: PBRT v4 A.5.1
+inline void concentric_disk(double u1, double u2, double& dx, double& dy) {
+    double a = 2.0 * u1 - 1.0, b = 2.0 * u2 - 1.0;
+    if (a == 0.0 && b == 0.0) { dx = dy = 0.0; return; }
+    double r, theta;
+    if (std::abs(a) > std::abs(b)) { r = a; theta = (PI / 4.0) * (b / a); }
+    else                           { r = b; theta = PI / 2.0 - (PI / 4.0) * (a / b); }
+    dx = r * std::cos(theta);
+    dy = r * std::sin(theta);
 }
 
 inline Vec3 orient(const Vec3& p) {
@@ -991,6 +1010,7 @@ int main(int argc, char** argv) {
     //       ./render 4 256 256 icon --heatmap=bloat  … 当たった三角形の「箱のムダ」を色にする
     //       ./render 4 256 256 icon --heatmap --heatmap-scale=130  … 黄色の値を固定（変更前後を同じ目盛りで比べる）
     //       ./render 64 512 512 icon --camera cameras/example.txt … カメラ（構図）を key=value のファイルで上書き
+    //       （カメラ設定に aperture = 0.02 / focus = 0 を書くと被写界深度。cameras/dof.txt）
     //       ./render 64 512 512 icon --presplit      … 細長い三角形を箱ごと分けてから BVH を作る（=8 と同じ。--presplit=4 など）
     // -o などのオプションを先に取り除き、残りを従来どおり位置で解釈する（既存の引数の意味は変えない）
     std::string out_path;   // 空なら従来どおり日時から名前を作る
@@ -1223,6 +1243,13 @@ int main(int argc, char** argv) {
     Vec3 r2 = right * std::cos(roll) + up * std::sin(roll);
     Vec3 u2 = up * std::cos(roll) - right * std::sin(roll);
     right = r2; up = u2;
+    // 薄レンズ：レンズの半径と、ピントの合う平面までの距離（forward 方向に測る）
+    double obj_size = std::max(size.x, size.y);
+    double lens_r = cp.aperture * obj_size;
+    double focus_dist = std::max(1e-6, (center - cam_pos).dot(forward) + cp.focus * obj_size);
+    if (lens_r > 0.0)
+        std::printf("被写界深度: レンズ半径 %.4g、ピント距離 %.4g（カメラから構図の中心まで %.4g）\n",
+                    lens_r, focus_dist, (center - cam_pos).dot(forward));
 
     std::vector<unsigned char> img((size_t)W * H * 3);
 
@@ -1243,16 +1270,27 @@ int main(int argc, char** argv) {
                 double u = ((x + rng.next()) / W * 2.0 - 1.0) * half_w;
                 double v = ((1.0 - (y + rng.next()) / H) * 2.0 - 1.0) * half_h;
                 Vec3 dir = (forward + right * u + up * v).normalize();
+                Ray cam_ray{cam_pos, dir};
+                if (lens_r > 0.0) {
+                    // 薄レンズ：ピントの平面上の点（ピンホールのレイが通る点）に、レンズ上のランダムな点から向かう
+                    //   ピント面にある物はどのレンズ位置からでも同じ点に写る → くっきり、それ以外はぼける
+                    //   （aperture = 0 のときは乱数を余分に使わないので、今までと同じ画像になる）
+                    Vec3 focal_pt = cam_pos + (forward + right * u + up * v) * focus_dist;
+                    double lx, ly;
+                    concentric_disk(rng.next(), rng.next(), lx, ly);
+                    Vec3 o = cam_pos + (right * lx + up * ly) * lens_r;
+                    cam_ray = {o, (focal_pt - o).normalize()};
+                }
                 Vec3 c;
                 if (ICON) {
                     // 1本目の交差をここで1回だけ求め、当たったらそのまま trace に渡す
                     // （以前は「当たったか」を調べたあと trace の中でもう一度同じレイを走査していた）
                     HitRecord probe;
-                    if (!bvh.hit({cam_pos, dir}, probe)) continue;  // 背景は後で単色で塗る
+                    if (!bvh.hit(cam_ray, probe)) continue;  // 背景は後で単色で塗る
                     ++hits;
-                    c = trace({cam_pos, dir}, bvh, mats, rng, 10, &probe);
+                    c = trace(cam_ray, bvh, mats, rng, 10, &probe);
                 } else {
-                    c = trace({cam_pos, dir}, bvh, mats, rng, 10);
+                    c = trace(cam_ray, bvh, mats, rng, 10);
                 }
                 // ホタル（極端に明るい点）を抑える
                 double m = std::max({c.x, c.y, c.z});
@@ -1289,6 +1327,10 @@ int main(int argc, char** argv) {
     if (OUTLINE) {
         std::vector<int> ids((size_t)W * H, -1);
         std::vector<double> depth((size_t)W * H, INF);
+        std::vector<float> coc;   // 被写界深度のときだけ：ピクセルごとのぼけの半径（ピクセル単位）
+        if (lens_r > 0.0) coc.assign((size_t)W * H, 0.0f);
+        // ピント面での 1 ピクセルの大きさ（ぼけの半径をピクセルに直すのに使う）
+        double px_at_focus = 2.0 * half_h * focus_dist / H;
         #pragma omp parallel for schedule(dynamic, 4)
         for (int y = 0; y < H; ++y) {
             for (int x = 0; x < W; ++x) {
@@ -1299,6 +1341,11 @@ int main(int argc, char** argv) {
                 if (bvh.hit({cam_pos, dir}, rec)) {
                     ids[(size_t)y * W + x] = rec.obj;
                     depth[(size_t)y * W + x] = rec.t;
+                    if (lens_r > 0.0) {
+                        // 錯乱円：奥行き z の点は、ピント面の上で 半径 lens_r·|z − f| / z の円にぼける（相似な三角形）
+                        double z = rec.t * dir.dot(forward);
+                        coc[(size_t)y * W + x] = (float)(lens_r * std::abs(z - focus_dist) / z / px_at_focus);
+                    }
                 }
             }
         }
@@ -1325,6 +1372,35 @@ int main(int argc, char** argv) {
                 }
                 line[i] = edge ? 1.0f : 0.0f;
             }
+        }
+        // 被写界深度のとき：線も絵と同じだけぼかす（線だけくっきり残ると、ぼけた鎖の上に線が浮いて見える）
+        //   「各ピクセルの線のインクを、そのピクセルの錯乱円の中に均等にばらまく」を、
+        //   「周りのピクセルのうち、その錯乱円が自分に届くものを集める」形（scatter-as-gather）で計算する
+        //   参考: PBRT v4 5.2.3（薄レンズ）, Potmesil & Chakravarty "A Lens and Aperture Camera Model" (1981)
+        if (lens_r > 0.0) {
+            constexpr int MAX_COC = 16;   // ぼけの半径の上限（ピクセル）。重くなりすぎないように
+            std::vector<float> blurred((size_t)W * H, 0.0f);
+            #pragma omp parallel for schedule(dynamic, 4)
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    double acc = 0.0;
+                    for (int dy = -MAX_COC; dy <= MAX_COC; ++dy) {
+                        int yy = y + dy;
+                        if (yy < 0 || yy >= H) continue;
+                        for (int dx = -MAX_COC; dx <= MAX_COC; ++dx) {
+                            int xx = x + dx;
+                            if (xx < 0 || xx >= W) continue;
+                            size_t j = (size_t)yy * W + xx;
+                            if (line[j] == 0.0f) continue;
+                            double r = std::min((double)MAX_COC, std::max(0.5, (double)coc[j]));
+                            if (dx * dx + dy * dy > r * r) continue;
+                            acc += line[j] / (PI * std::max(1.0, r * r));   // 円の面積で割る → インクの総量は変わらない
+                        }
+                    }
+                    blurred[(size_t)y * W + x] = (float)std::min(1.0, acc);
+                }
+            }
+            line.swap(blurred);
         }
         // 線のふちを少しぼかしてから重ねる（ギザギザ防止）
         Vec3 lc(OUTLINE_RGB[0] / 255.0, OUTLINE_RGB[1] / 255.0, OUTLINE_RGB[2] / 255.0);
