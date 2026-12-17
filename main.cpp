@@ -12,7 +12,6 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
-#include <random>
 #include <string>
 #include <vector>
 #include <omp.h>
@@ -49,6 +48,9 @@ struct Material {
     double transmission = 0.0;
     double ior = 1.5;
     double clearcoat = 0.5;   // 表面のツヤ（エナメル感）の強さ
+    // 透過物の吸収（Beer–Lambert）。中を absorb_dist だけ進むと色がちょうど color になる
+    //   0 なら従来どおり「入るときに color を1回掛ける」
+    double absorb_dist = 0.0;
 };
 
 struct Triangle {
@@ -310,12 +312,37 @@ private:
     }
 };
 
-// 乱数ユーティリティ
+// 乱数ユーティリティ：PCG32（O'Neill 2014, https://www.pcg-random.org/）
+//   状態 64bit・出力 32bit の小さな乱数。mt19937_64（状態 2.5KB）より軽く、統計的な質も十分
+//   PBRT v4 も同じ PCG32 を使い、ピクセルごとに「系列（stream）」を変えている（PBRT v4 B.2.11）
+inline uint64_t splitmix64(uint64_t z) {   // 整数を「よく混ぜる」ハッシュ（ピクセル座標 → シード）
+    z += 0x9e3779b97f4a7c15ULL;
+    z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+    return z ^ (z >> 31);
+}
 struct RNG {
-    std::mt19937_64 gen;
-    std::uniform_real_distribution<double> dist{0.0, 1.0};
-    RNG(uint64_t seed) : gen(seed) {}
-    double next() { return dist(gen); }
+    uint64_t state = 0, inc = 1;
+    // seed: 開始位置、seq: 系列番号（違う系列どうしは重ならない）
+    explicit RNG(uint64_t seed, uint64_t seq = 0x14057b7ef767814fULL) {
+        inc = (seq << 1u) | 1u;
+        next_u32();
+        state += seed;
+        next_u32();
+    }
+    // ピクセル (x, y) 専用の乱数。並列化の分け方（行・タイル）やスレッド数を変えても同じ画像になる
+    static RNG for_pixel(int x, int y, uint64_t salt = 1337) {
+        uint64_t key = ((uint64_t)(uint32_t)y << 32) | (uint32_t)x;
+        return RNG(splitmix64(key ^ salt), splitmix64(key + salt));
+    }
+    uint32_t next_u32() {
+        uint64_t old = state;
+        state = old * 6364136223846793005ULL + inc;
+        uint32_t xorshifted = (uint32_t)(((old >> 18u) ^ old) >> 27u);
+        uint32_t rot = (uint32_t)(old >> 59u);
+        return (xorshifted >> rot) | (xorshifted << ((-rot) & 31));
+    }
+    double next() { return next_u32() * 0x1p-32; }   // [0, 1)
     Vec3 in_unit_sphere() {
         while (true) {
             Vec3 p(next() * 2 - 1, next() * 2 - 1, next() * 2 - 1);
@@ -354,8 +381,16 @@ constexpr double ENV_KEY      = 6.5;   // キーライトの強さ
 constexpr double ENV_RIM      = 2.2;   // リムライトの強さ
 constexpr double EXPOSURE     = 1.25;  // 露出
 constexpr double SATURATION   = 1.10;  // 彩度（1.0 で無補正）
+// 宝石の中をこの距離進むと指定の色になる（0 で従来の「入るときに1回だけ色を掛ける」近似）
+//   宝石の厚みは 0.1 前後だが、屈折率 1.65 だと全反射で中を何往復もするので、光の道のりはその何倍にもなる
+//   小さくするほど濃く・赤寄りになる（緑が先に吸われるので、長い道のりほど赤が残る）
+constexpr double GEM_ABSORB_DIST = 1.2;
 // ===== イラスト風の見た目 =====
-constexpr bool   ILLUST        = true;   // false で従来の写実寄りの計算
+// make ILLUST=0（または -DMURASAME_ILLUST=0）で写実寄りの計算に切り替えられる
+#ifndef MURASAME_ILLUST
+#define MURASAME_ILLUST 1
+#endif
+constexpr bool   ILLUST        = MURASAME_ILLUST != 0;   // false で従来の写実寄りの計算
 constexpr double TOON_SOFT     = 0.06;   // 明暗の境目のぼかし幅（小さいほどパキッと2段階）
 constexpr double SHADOW_LEVEL  = 0.0;    // 陰の側に残すキーライトの割合（0〜1）
 constexpr double HL_SIZE_DEG   = 7.0;    // ハイライトの大きさ（角度）
@@ -432,6 +467,42 @@ double smoothstep(double e0, double e1, double x) {
     return t * t * (3.0 - 2.0 * t);
 }
 
+// ===== GGX マイクロファセット（金属の反射） =====
+//   表面を「向きがばらばらな小さな鏡の集まり」と考え、その向きの分布を GGX（Trowbridge–Reitz）で表す
+//   サンプリングは「見えている微小面の法線の分布」（VNDF, Heitz 2018）から引く → 重みが G2/G1 だけになり、ばらつきが小さい
+//   参考: PBRT v4 9.6「Roughness Using Microfacet Theory」, Heitz "Sampling the GGX Distribution of Visible Normals" (JCGT 2018)
+
+// n を z 軸とする正規直交基底（Duff et al. "Building an Orthonormal Basis, Revisited" 2017）
+inline void onb(const Vec3& n, Vec3& t, Vec3& b) {
+    double sign = std::copysign(1.0, n.z);
+    double a = -1.0 / (sign + n.z);
+    double c = n.x * n.y * a;
+    t = Vec3(1.0 + sign * n.x * n.x * a, sign * c, -sign * n.x);
+    b = Vec3(c, sign + n.y * n.y * a, -n.y);
+}
+
+// Smith の Λ（局所座標、z が法線）。G1 = 1 / (1 + Λ)
+inline double smith_lambda(const Vec3& w, double alpha) {
+    double cos2 = w.z * w.z;
+    if (cos2 <= 0.0) return INF;
+    double tan2 = std::max(0.0, 1.0 - cos2) / cos2;
+    return 0.5 * (-1.0 + std::sqrt(1.0 + alpha * alpha * tan2));
+}
+
+// 視線 wo（局所座標、上向き）から見える微小面の法線を1つ引く（等方 GGX、Heitz 2018 のアルゴリズム）
+Vec3 sample_ggx_vndf(const Vec3& wo, double alpha, double u1, double u2) {
+    Vec3 vh = Vec3(alpha * wo.x, alpha * wo.y, wo.z).normalize();   // 粗さ1の半球に引き伸ばす
+    double lensq = vh.x * vh.x + vh.y * vh.y;
+    Vec3 t1 = lensq > 0 ? Vec3(-vh.y, vh.x, 0) / std::sqrt(lensq) : Vec3(1, 0, 0);
+    Vec3 t2 = vh.cross(t1);
+    double r = std::sqrt(u1), phi = 2.0 * PI * u2;
+    double p1 = r * std::cos(phi), p2 = r * std::sin(phi);
+    double s = 0.5 * (1.0 + vh.z);
+    p2 = (1.0 - s) * std::sqrt(std::max(0.0, 1.0 - p1 * p1)) + s * p2;   // 見えている側に寄せる
+    Vec3 nh = t1 * p1 + t2 * p2 + vh * std::sqrt(std::max(0.0, 1.0 - p1 * p1 - p2 * p2));
+    return Vec3(alpha * nh.x, alpha * nh.y, std::max(1e-6, nh.z)).normalize();   // 元の粗さに戻す
+}
+
 // 光源の方向に何もなければ true（影の判定）
 bool visible(const BVH& bvh, const Vec3& p, const Vec3& dir) {
     return !bvh.occluded({p, dir});
@@ -462,6 +533,15 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
         Vec3 n  = front_face ? rec.normal : -rec.normal;
         Vec3 gn = front_face ? rec.geo_normal : -rec.geo_normal;
         Vec3 p_off = rec.pos + gn * 1e-4;
+
+        // 透過物の中を進んできた（裏から当たった）なら、進んだ距離ぶん吸収する（Beer–Lambert の法則）
+        //   T = exp(-σ_a · d)、σ_a = -ln(color) / absorb_dist
+        //   → 薄い縁は淡く、厚い所・中で何度も反射した光は濃く色づく（宝石らしい色の深さ）
+        if (mat.transmission > 0.0 && mat.absorb_dist > 0.0 && !front_face) {
+            double d = rec.t * r.d.length() / mat.absorb_dist;
+            auto tr = [d](double c) { return std::exp(std::log(std::max(c, 1e-6)) * d); };
+            throughput = throughput * Vec3(tr(mat.color.x), tr(mat.color.y), tr(mat.color.z));
+        }
 
         // 蝶の板：斜めの白い帯（表側だけ）
         if (ILLUST && depth == 0 && rec.group == 1 && n.dot(BF_N) > 0.0) {
@@ -500,18 +580,31 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
                 reflected = true;
             }
             next_dir = (next_dir + rng.in_unit_sphere() * (mat.roughness * 0.2)).normalize();
-            // 色が付くのは中に入るときだけ（出るときにも掛けると濃く濁る）
-            if (!reflected && front_face) throughput = throughput * mat.color;
+            // absorb_dist が無いときの近似：色が付くのは中に入るときだけ（出るときにも掛けると濃く濁る）
+            if (!reflected && front_face && mat.absorb_dist <= 0.0) throughput = throughput * mat.color;
             Vec3 offset = (next_dir.dot(gn) > 0 ? gn : -gn) * 1e-4;
             r = {rec.pos + offset, next_dir};
             specular_path = true;
         }
-        // 2. 金属反射（金のビーズ鎖など）
+        // 2. 金属反射（金のビーズ鎖など）：GGX マイクロファセット + VNDF サンプリング
         else if (mat.metallic > rng.next()) {
-            Vec3 reflected = reflect(unit_d, n);
-            Vec3 next_dir = (reflected + rng.in_unit_sphere() * mat.roughness).normalize();
+            double alpha = std::max(1e-3, mat.roughness * mat.roughness);   // 見た目の粗さ → GGX の α（よく使う2乗の対応）
+            Vec3 t, b;
+            onb(n, t, b);
+            Vec3 wo_l((-unit_d).dot(t), (-unit_d).dot(b), (-unit_d).dot(n));
+            if (wo_l.z <= 0.0) wo_l.z = 1e-4;   // スムーズ法線の裏から見ている（輪郭付近）→ ほぼ真横として扱う
+            wo_l = wo_l.normalize();
+            Vec3 m_l = sample_ggx_vndf(wo_l, alpha, rng.next(), rng.next());
+            Vec3 wi_l = reflect(-wo_l, m_l);
+            if (wi_l.z <= 0.0) break;            // 微小面で反射して下向き → 表面に遮られる（エネルギーが少し減る）
+            Vec3 next_dir = (t * wi_l.x + b * wi_l.y + n * wi_l.z).normalize();
             if (next_dir.dot(gn) <= 0) break;
-            throughput = throughput * mat.color;
+            // 重み = F(wi·m) · G2 / G1(wo)（VNDF で引くと D と余弦と pdf が打ち消し合う）
+            double lo = smith_lambda(wo_l, alpha), li = smith_lambda(wi_l, alpha);
+            double g2_over_g1 = (1.0 + lo) / (1.0 + lo + li);
+            double f5 = std::pow(1.0 - std::clamp(wi_l.dot(m_l), 0.0, 1.0), 5.0);
+            Vec3 fresnel = mat.color + (Vec3(1.0) - mat.color) * f5;   // Schlick：F0 = 金属の色、斜めほど白っぽく
+            throughput = throughput * fresnel * g2_over_g1;
             r = {rec.pos + gn * 1e-4, next_dir};
             specular_path = true;
         }
@@ -565,7 +658,7 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
     return radiance;
 }
 
-// 描画の進捗表示（行単位）。端末なら同じ行を \r で書き換え、ログ（リダイレクト先）なら 10% ごとに1行
+// 描画の進捗表示（タイル単位）。端末なら同じ行を \r で書き換え、ログ（リダイレクト先）なら 10% ごとに1行
 struct Progress {
     int total;
     double t0;
@@ -573,10 +666,12 @@ struct Progress {
     std::atomic<int> done{0};
     std::atomic<int> next_report;   // ログ出力時の次の報告しきい値（行数）
     std::atomic<double> last_print{0.0};   // 端末出力の間引き用
-    Progress(int total_rows) : total(total_rows), t0(omp_get_wtime()), tty(isatty(fileno(stderr))),
-                               next_report(std::max(1, total_rows / 10)) {}
-    // 1行描き終わるたびに呼ぶ（どのスレッドからでもよい）
-    void row_done() {
+    const char* unit;   // 単位の名前（"タイル" など）
+    Progress(int total_units, const char* unit_name = "行")
+        : total(total_units), t0(omp_get_wtime()), tty(isatty(fileno(stderr))),
+          next_report(std::max(1, total_units / 10)), unit(unit_name) {}
+    // 1単位（行・タイル）描き終わるたびに呼ぶ（どのスレッドからでもよい）
+    void unit_done() {
         int d = ++done;
         double now = omp_get_wtime();
         if (tty) {
@@ -591,7 +686,7 @@ struct Progress {
                 }
             }
         } else {
-            if (d == total) {   // 最後の1行は必ず表示（100%）
+            if (d == total) {   // 最後は必ず表示（100%）
                 #pragma omp critical(progress_print)
                 print(d, now, '\n');
                 return;
@@ -610,8 +705,8 @@ struct Progress {
         double frac = (double)d / total;
         // 残り時間 = ここまでの速さが続くと仮定した単純な見積もり
         double remain = frac > 0 ? el * (1.0 - frac) / frac : 0.0;
-        std::fprintf(stderr, "  描画中 %3d%% (%d/%d 行) 経過 %.1f s / 残り約 %.1f s%s%c",
-                     (int)(frac * 100.0), d, total, el, remain, end == '\r' ? "   " : "", end);
+        std::fprintf(stderr, "  描画中 %3d%% (%d/%d %s) 経過 %.1f s / 残り約 %.1f s%s%c",
+                     (int)(frac * 100.0), d, total, unit, el, remain, end == '\r' ? "   " : "", end);
         std::fflush(stderr);
     }
 };
@@ -639,8 +734,8 @@ int render_heatmap(const BVH& bvh, int W, int H, int SPP, bool ICON, const Vec3&
     std::cout << "Heatmap " << W << "x" << H << " (" << spp << " rays/pixel)..." << std::endl;
     #pragma omp parallel for schedule(dynamic, 1)
     for (int y = 0; y < H; ++y) {
-        RNG rng(1337 + (uint64_t)y * 9973);
         for (int x = 0; x < W; ++x) {
+            RNG rng = RNG::for_pixel(x, y);
             TraversalStats st;
             for (int s = 0; s < spp; ++s) {
                 double u = ((x + rng.next()) / W * 2.0 - 1.0) * half_w;
@@ -748,6 +843,7 @@ int main(int argc, char** argv) {
             // ピンクの宝石（透過）
             mat.color = srgb(245, 150, 200);
             mat.transmission = 0.92; mat.roughness = 0.03; mat.ior = 1.65;
+            mat.absorb_dist = GEM_ABSORB_DIST;
         } else if (has("Butterfly_Purple")) {
             // 蝶の本体：濃い紫のエナメル（不透明）
             mat.color = srgb(52, 28, 92);
@@ -892,56 +988,67 @@ int main(int argc, char** argv) {
     std::cout << "Rendering " << W << "x" << H << " (" << SPP << " spp) with "
               << omp_get_max_threads() << " threads..." << std::endl;
 
-    Progress progress(H);
+    // タイル（TILE x TILE ピクセル）単位で並列化する
+    //   行単位より仕事の粒がそろい、重い所（蝶の中央）が1スレッドに偏りにくい。
+    //   近いピクセルは BVH の同じノードを通るので、キャッシュにも乗りやすい（PBRT v4 1.3.4 も 16x16 のタイル）
+    //   乱数はピクセルごとなので、タイルの大きさやスレッド数を変えても画像は同じ
+    constexpr int TILE = 16;
+    const int tiles_x = (W + TILE - 1) / TILE, tiles_y = (H + TILE - 1) / TILE;
+    const int n_tiles = tiles_x * tiles_y;
+    Progress progress(n_tiles, "タイル");
     #pragma omp parallel for schedule(dynamic, 1)
-    for (int y = 0; y < H; ++y) {
-        RNG rng(1337 + (uint64_t)y * 9973);
-        for (int x = 0; x < W; ++x) {
-            Vec3 col(0);
-            int hits = 0;   // カメラから直接モデルに当たったサンプル数（背景との境界のアンチエイリアス用）
-            for (int s = 0; s < SPP; ++s) {
-                double u = ((x + rng.next()) / W * 2.0 - 1.0) * half_w;
-                double v = ((1.0 - (y + rng.next()) / H) * 2.0 - 1.0) * half_h;
-                Vec3 dir = (forward + right * u + up * v).normalize();
-                Vec3 c;
-                if (ICON) {
-                    // 1本目の交差をここで1回だけ求め、当たったらそのまま trace に渡す
-                    // （以前は「当たったか」を調べたあと trace の中でもう一度同じレイを走査していた）
-                    HitRecord probe;
-                    if (!bvh.hit({cam_pos, dir}, probe)) continue;  // 背景は後で単色で塗る
-                    ++hits;
-                    c = trace({cam_pos, dir}, bvh, mats, rng, 10, &probe);
-                } else {
-                    c = trace({cam_pos, dir}, bvh, mats, rng, 10);
+    for (int ti = 0; ti < n_tiles; ++ti) {
+        const int x0 = (ti % tiles_x) * TILE, y0 = (ti / tiles_x) * TILE;
+        const int x1 = std::min(W, x0 + TILE), y1 = std::min(H, y0 + TILE);
+        for (int y = y0; y < y1; ++y) {
+            for (int x = x0; x < x1; ++x) {
+                RNG rng = RNG::for_pixel(x, y);   // ピクセルごとに独立した乱数
+                Vec3 col(0);
+                int hits = 0;   // カメラから直接モデルに当たったサンプル数（背景との境界のアンチエイリアス用）
+                for (int s = 0; s < SPP; ++s) {
+                    double u = ((x + rng.next()) / W * 2.0 - 1.0) * half_w;
+                    double v = ((1.0 - (y + rng.next()) / H) * 2.0 - 1.0) * half_h;
+                    Vec3 dir = (forward + right * u + up * v).normalize();
+                    Vec3 c;
+                    if (ICON) {
+                        // 1本目の交差をここで1回だけ求め、当たったらそのまま trace に渡す
+                        // （以前は「当たったか」を調べたあと trace の中でもう一度同じレイを走査していた）
+                        HitRecord probe;
+                        if (!bvh.hit({cam_pos, dir}, probe)) continue;  // 背景は後で単色で塗る
+                        ++hits;
+                        c = trace({cam_pos, dir}, bvh, mats, rng, 10, &probe);
+                    } else {
+                        c = trace({cam_pos, dir}, bvh, mats, rng, 10);
+                    }
+                    // ホタル（極端に明るい点）を抑える
+                    double m = std::max({c.x, c.y, c.z});
+                    if (m > 20.0) c = c * (20.0 / m);
+                    col = col + c;
                 }
-                // ホタル（極端に明るい点）を抑える
-                double m = std::max({c.x, c.y, c.z});
-                if (m > 20.0) c = c * (20.0 / m);
-                col = col + c;
-            }
-            int n = ICON ? std::max(hits, 1) : SPP;
-            col = col / (double)n * EXPOSURE;
+                int n = ICON ? std::max(hits, 1) : SPP;
+                col = col / (double)n * EXPOSURE;
 
-            // 彩度補正
-            double lum = 0.2126 * col.x + 0.7152 * col.y + 0.0722 * col.z;
-            col = Vec3(lum) + (col - Vec3(lum)) * SATURATION;
-            col = {std::max(0.0, col.x), std::max(0.0, col.y), std::max(0.0, col.z)};
+                // 彩度補正
+                double lum = 0.2126 * col.x + 0.7152 * col.y + 0.0722 * col.z;
+                col = Vec3(lum) + (col - Vec3(lum)) * SATURATION;
+                col = {std::max(0.0, col.x), std::max(0.0, col.y), std::max(0.0, col.z)};
 
-            // ACES トーンマッピング + ガンマ補正 (2.2)
-            auto tonemap = [](double c) { return std::pow(aces(c), 1.0 / 2.2); };
-            size_t idx = ((size_t)y * W + x) * 3;
-            Vec3 out(tonemap(col.x), tonemap(col.y), tonemap(col.z));
-            if (ICON) {
-                // 背景色は補正をかけずそのまま出す。モデルとの境界は当たった割合で混ぜる
-                double a = (double)hits / SPP;
-                Vec3 bg(ICON_BG[0] / 255.0, ICON_BG[1] / 255.0, ICON_BG[2] / 255.0);
-                out = out * a + bg * (1.0 - a);
+                // ACES トーンマッピング + ガンマ補正 (2.2)
+                auto tonemap = [](double c) { return std::pow(aces(c), 1.0 / 2.2); };
+                size_t idx = ((size_t)y * W + x) * 3;
+                Vec3 out(tonemap(col.x), tonemap(col.y), tonemap(col.z));
+                if (ICON) {
+                    // 背景色は補正をかけずそのまま出す。モデルとの境界は当たった割合で混ぜる
+                    double a = (double)hits / SPP;
+                    Vec3 bg(ICON_BG[0] / 255.0, ICON_BG[1] / 255.0, ICON_BG[2] / 255.0);
+                    out = out * a + bg * (1.0 - a);
+                }
+                img[idx + 0] = (unsigned char)(std::clamp(out.x, 0.0, 1.0) * 255.99);
+                img[idx + 1] = (unsigned char)(std::clamp(out.y, 0.0, 1.0) * 255.99);
+                img[idx + 2] = (unsigned char)(std::clamp(out.z, 0.0, 1.0) * 255.99);
             }
-            img[idx + 0] = (unsigned char)(std::clamp(out.x, 0.0, 1.0) * 255.99);
-            img[idx + 1] = (unsigned char)(std::clamp(out.y, 0.0, 1.0) * 255.99);
-            img[idx + 2] = (unsigned char)(std::clamp(out.z, 0.0, 1.0) * 255.99);
         }
-        progress.row_done();
+        progress.unit_done();
     }
     double t_traced = omp_get_wtime();
 
