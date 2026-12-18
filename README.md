@@ -19,4 +19,4 @@ OMP_NUM_THREADS= 4
 ./raytracer 48 1024 1024 icon
 ```
 
-Makefile でも同じようにビルドできます（`make` / `make icon` / `make ILLUST=0` で写実モード、`make clean`）。
+Makefile でも同じようにビルドできます（`make` / `make icon` / `make ILLUST=0` で写実モード、`make METAL_FRESNEL=0` で金を従来の Schlick 近似に、`make clean`）。

@@ -1,6 +1,7 @@
 # ムラサメ様の髪飾りレイトレーサー
 #   make              … ビルド（README と同じ g++ -O3 -march=native -fopenmp -std=c++17）
 #   make ILLUST=0     … 写実寄りモード（イラスト風の陰影・輪郭を使わない計算）でビルド
+#   make METAL_FRESNEL=0 … 金のフレネルを従来の Schlick 近似に（1 = 導体フレネル【既定】、2 = 実測の金の n,k）
 #   make icon         … 低解像度のお試しアイコン（8spp 256x256、test-icon.png）
 #   make full         … 低解像度のお試し全体（8spp 200x300、test-full.png）
 #   make heatmap      … BVH 走査コストのヒートマップ（test-heatmap.png）
@@ -10,12 +11,14 @@
 CXX      ?= g++
 CXXFLAGS ?= -O3 -march=native -fopenmp -std=c++17
 ILLUST   ?= 1
+METAL_FRESNEL ?= 1
 SPP      ?= 8
 TARGET   := raytracer
 
-# ILLUST を変えたら作り直す（前回のビルド設定をファイルに残して比べる）
+# ILLUST や METAL_FRESNEL を変えたら作り直す（前回のビルド設定をファイルに残して比べる）
 BUILD_CFG := .build-config
-CFG_NOW   := $(CXX) $(CXXFLAGS) -DMURASAME_ILLUST=$(ILLUST)
+DEFS      := -DMURASAME_ILLUST=$(ILLUST) -DMURASAME_METAL_FRESNEL=$(METAL_FRESNEL)
+CFG_NOW   := $(CXX) $(CXXFLAGS) $(DEFS)
 $(shell [ "$$(cat $(BUILD_CFG) 2>/dev/null)" = "$(CFG_NOW)" ] || echo "$(CFG_NOW)" > $(BUILD_CFG))
 
 .PHONY: all icon full heatmap clean
@@ -23,7 +26,7 @@ $(shell [ "$$(cat $(BUILD_CFG) 2>/dev/null)" = "$(CFG_NOW)" ] || echo "$(CFG_NOW
 all: $(TARGET)
 
 $(TARGET): main.cpp tiny_obj_loader.h stb_image_write.h $(BUILD_CFG)
-	$(CXX) $(CXXFLAGS) -DMURASAME_ILLUST=$(ILLUST) main.cpp -o $@
+	$(CXX) $(CXXFLAGS) $(DEFS) main.cpp -o $@
 
 icon: $(TARGET)
 	./$(TARGET) $(SPP) 256 256 icon -o test-icon.png
