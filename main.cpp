@@ -13,6 +13,7 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 #include <omp.h>
@@ -42,6 +43,8 @@ struct Vec3 {
 
 struct Ray { Vec3 o, d; };
 
+struct GGXEnergy;   // 下で定義（金属のマルチスキャッタリング補正の表）
+
 struct Material {
     Vec3 color{0.8};
     double metallic = 0.0;
@@ -54,6 +57,10 @@ struct Material {
     double absorb_dist = 0.0;
     // 金属の複素屈折率 η + i·k（RGB の3波長ぶん）。k が全部 0 なら従来の Schlick（F0 = color）
     Vec3 eta{0.0}, k{0.0};
+    // 粗い金属のマルチスキャッタリング補正用（金属だけ。GGXEnergy は下で定義）
+    std::shared_ptr<const GGXEnergy> ms;
+    Vec3 ms_F0{0.0};          // 正面の反射率（失われた光をこの色で足し戻す）
+    bool ms_ready = false;
 };
 
 struct Triangle {
@@ -568,6 +575,49 @@ Vec3 sample_ggx_vndf(const Vec3& wo, double alpha, double u1, double u2) {
     return Vec3(alpha * nh.x, alpha * nh.y, std::max(1e-6, nh.z)).normalize();   // 元の粗さに戻す
 }
 
+// ===== 粗い金属のマルチスキャッタリング補正（Kulla & Conty 2017 / Turquin 2019） =====
+//   GGX（Smith のモデル）は「微小面で1回だけ反射した光」しか数えない。粗い面では、微小面に当たって
+//   反射した光が隣の微小面に遮られて捨てられる（上の `wi_l.z <= 0` と G2/G1 < 1 の所）が、
+//   実際にはその光は何度か跳ね返ってから外に出てくる。だから粗い金属ほど実物より暗くなる。
+//   E(μ) = 「F = 1 の真っ白な金属を余弦 μ の向きから見たとき、1回散乱で返ってくる光の割合」を
+//   前もってモンテカルロで表にしておき、失われた 1 − E を F0 の色で足し戻す：
+//     重み × (1 + F0 · (1 − E(μ)) / E(μ))      （Turquin 2019 の近似）
+//   参考: PBRT v4 では扱わない（Mitsuba 3 / Filament が採用）。Kulla & Conty "Revisiting Physically Based
+//         Shading at Imageworks" (SIGGRAPH 2017 Course), Turquin "Practical multiple scattering compensation
+//         for microfacet models" (2019)
+#ifndef MURASAME_METAL_MS
+#define MURASAME_METAL_MS 1
+#endif
+constexpr bool METAL_MS = MURASAME_METAL_MS != 0;
+struct GGXEnergy {
+    static constexpr int N = 32;   // μ の刻み数
+    double E[N] = {0};
+    // 1回散乱のエネルギー E(μ) を、描画と同じサンプリング（VNDF + 重み G2/G1）で見積もる
+    static double estimate(double mu, double alpha, RNG& rng, int samples) {
+        Vec3 wo(std::sqrt(std::max(0.0, 1.0 - mu * mu)), 0.0, mu);
+        double sum = 0.0;
+        for (int s = 0; s < samples; ++s) {
+            double u1 = rng.next(), u2 = rng.next();
+            Vec3 m = sample_ggx_vndf(wo, alpha, u1, u2);
+            Vec3 wi = wo * -1.0 + m * (2.0 * wo.dot(m));   // reflect(-wo, m)
+            if (wi.z <= 0.0) continue;
+            double lo = smith_lambda(wo, alpha), li = smith_lambda(wi, alpha);
+            sum += (1.0 + lo) / (1.0 + lo + li);
+        }
+        return sum / samples;
+    }
+    void build(double alpha, int samples = 4096) {
+        RNG rng(20171231);   // 固定のシード → 毎回同じ表（画像も毎回同じ）
+        for (int i = 0; i < N; ++i) E[i] = estimate((i + 0.5) / N, alpha, rng, samples);
+    }
+    double eval(double mu) const {
+        double x = std::clamp(mu * N - 0.5, 0.0, N - 1.0);
+        int i = std::min(N - 2, (int)x);
+        double f = x - i;
+        return E[i] * (1.0 - f) + E[i + 1] * f;
+    }
+};
+
 // 光源の方向に何もなければ true（影の判定）
 bool visible(const BVH& bvh, const Vec3& p, const Vec3& dir) {
     return !bvh.occluded({p, dir});
@@ -691,6 +741,11 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
                 fresnel = mat.color + (Vec3(1.0) - mat.color) * f5;   // Schlick：F0 = 金属の色、斜めほど白っぽく
             }
             throughput = throughput * fresnel * g2_over_g1;
+            // 遮られて失われた光（1 − E）を F0 の色で足し戻す（粗い金属が暗くなりすぎない）
+            if (METAL_MS && mat.ms_ready) {
+                double E = std::max(1e-3, mat.ms->eval(wo_l.z));
+                throughput = throughput * (Vec3(1.0) + mat.ms_F0 * ((1.0 - E) / E));
+            }
             r = {rec.pos + gn * 1e-4, next_dir};
             specular_path = true;
         }
@@ -928,7 +983,41 @@ bool fix_inward_mesh(const tinyobj::shape_t& shape, std::vector<Triangle>& tris,
     return true;
 }
 
+// 白い炉のテスト（white furnace test）: make furnace
+//   F = 1 の真っ白な金属は、エネルギーを失わないなら「どこから見ても返す光の割合 = 1」のはず。
+//   補正なしの E(μ) と、補正ありで別の乱数を使って測り直した値（≈ 1 になれば正しい）を表にする
+int furnace_test() {
+    const double roughs[] = {0.18, 0.3, 0.5, 0.7, 1.0};
+    const double mus[] = {0.1, 0.3, 0.5, 0.7, 0.9};
+    std::printf("roughness  alpha | 補正なし E(μ):  μ=0.1   0.3   0.5   0.7   0.9 | 平均E_avg | 補正あり:  μ=0.1   0.5   0.9\n");
+    for (double rg : roughs) {
+        double alpha = std::max(1e-3, rg * rg);
+        GGXEnergy tab;
+        tab.build(alpha);
+        double avg = 0.0;   // E_avg = 2 ∫ E(μ) μ dμ（いろんな向きから来る光の平均）
+        for (int i = 0; i < GGXEnergy::N; ++i) {
+            double mu = (i + 0.5) / GGXEnergy::N;
+            avg += 2.0 * tab.E[i] * mu / GGXEnergy::N;
+        }
+        std::printf("   %.2f   %.3f |               ", rg, alpha);
+        for (double mu : mus) std::printf(" %.3f", tab.eval(mu));
+        std::printf(" |   %.3f   |          ", avg);
+        RNG rng(777);   // 表を作ったのとは別の乱数で測り直す
+        for (double mu : {0.1, 0.5, 0.9}) {
+            double E = std::max(1e-3, tab.eval(mu));
+            double e = GGXEnergy::estimate(mu, alpha, rng, 1 << 16);
+            std::printf(" %.3f", e * (1.0 + (1.0 - E) / E));
+        }
+        std::printf("\n");
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
+#ifdef MURASAME_FURNACE_TEST
+    (void)argc; (void)argv;
+    return furnace_test();
+#endif
     // 使い方: ./render [SPP] [幅] [高さ] [icon] [-o 出力ファイル名]
     //   例: ./render 256 800 1200        … 従来どおり全体（日時-murasame.png）
     //       ./render 512 1024 1024 icon  … SNSアイコン（日時-murasame-icon.png）
@@ -1015,6 +1104,13 @@ int main(int argc, char** argv) {
         } else {
             mat.color = {m.diffuse[0], m.diffuse[1], m.diffuse[2]};
             mat.roughness = 0.45;
+        }
+        if (METAL_MS && mat.metallic > 0.0) {
+            auto tab = std::make_shared<GGXEnergy>();
+            tab->build(std::max(1e-3, mat.roughness * mat.roughness));
+            mat.ms = tab;
+            mat.ms_F0 = (mat.k.x + mat.k.y + mat.k.z > 0.0) ? fresnel_conductor(1.0, mat.eta, mat.k) : mat.color;
+            mat.ms_ready = true;
         }
         std::cout << "Material: " << name << std::endl;
         mats.push_back(mat);
