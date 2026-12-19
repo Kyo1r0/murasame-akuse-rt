@@ -417,9 +417,11 @@ constexpr double ENV_RIM      = 2.2;   // リムライトの強さ
 constexpr double EXPOSURE     = 1.25;  // 露出
 constexpr double SATURATION   = 1.10;  // 彩度（1.0 で無補正）
 // 宝石の中をこの距離進むと指定の色になる（0 で従来の「入るときに1回だけ色を掛ける」近似）
-//   宝石の厚みは 0.1 前後だが、屈折率 1.65 だと全反射で中を何往復もするので、光の道のりはその何倍にもなる
+//   宝石の中を光が進む距離を実際に測ると、平均 0.06（中央値 0.04〜0.06、上位 1% で 0.2）だったので、
+//   「平均的な道のりでちょうど指定のピンク」になる 0.06 にした（2026-12-20）。
 //   小さくするほど濃く・赤寄りになる（緑が先に吸われるので、長い道のりほど赤が残る）
-constexpr double GEM_ABSORB_DIST = 1.2;
+//   ※以前の 1.2 は、宝石のメッシュが裏返しだったせいで「カメラからの距離（約 6.5）」で吸収していた頃の値
+constexpr double GEM_ABSORB_DIST = 0.06;
 // 金のフレネルの計算方法（-DMURASAME_METAL_FRESNEL=0/1/2 で切り替え）
 //   0 = 従来の Schlick 近似（F0 = 金の color、斜めほど白に近づく）
 //   1 = 導体フレネル。正面の色は color のまま、縁の色味は実測の金から求めた値（Gulbrandsen 2014）【既定】
@@ -838,6 +840,46 @@ double aces(double x) {
     return std::clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 
+// 閉じたメッシュの三角形が「内向き」（裏返し）に作られていたら、向きをそろえて外向きにする
+//   透過物は「表から当たった = 入る」「裏から当たった = 出る」で屈折率の比と吸収を切り替えるので、
+//   三角形の巻き順が逆だと、カメラからのレイがいきなり「中から出る」扱いになる
+//   （屈折率が逆数になり、カメラからの距離ぶん Beer–Lambert で吸収されてしまう）。
+//   判定: 発散定理で符号つき体積 V = Σ v0·(v1×v2)/6 を求め、負なら内向き。
+//   閉じていない（ふちのある）メッシュは体積に意味がないので触らない。戻り値 = 裏返したか
+bool fix_inward_mesh(const tinyobj::shape_t& shape, std::vector<Triangle>& tris, size_t first) {
+    if (tris.size() <= first) return false;
+    // 閉じているか：すべての辺がちょうど2つの三角形に共有されている
+    std::vector<std::pair<int, int>> edges;
+    size_t off = 0;
+    for (size_t f = 0; f < shape.mesh.num_face_vertices.size(); ++f) {
+        int fv = shape.mesh.num_face_vertices[f];
+        if (fv == 3) {
+            for (int e = 0; e < 3; ++e) {
+                int a = shape.mesh.indices[off + e].vertex_index;
+                int b = shape.mesh.indices[off + (e + 1) % 3].vertex_index;
+                edges.emplace_back(std::min(a, b), std::max(a, b));
+            }
+        }
+        off += fv;
+    }
+    std::sort(edges.begin(), edges.end());
+    for (size_t i = 0; i < edges.size();) {
+        size_t j = i;
+        while (j < edges.size() && edges[j] == edges[i]) ++j;
+        if (j - i != 2) return false;   // ふち（1回）や3枚以上の共有 → 閉じていない
+        i = j;
+    }
+    double vol = 0.0;
+    for (size_t i = first; i < tris.size(); ++i)
+        vol += tris[i].v0.dot(tris[i].v1.cross(tris[i].v2)) / 6.0;
+    if (vol >= 0.0) return false;
+    for (size_t i = first; i < tris.size(); ++i) {
+        std::swap(tris[i].v1, tris[i].v2);   // 巻き順を逆に → 面法線 e1×e2 が外向きになる
+        std::swap(tris[i].n1, tris[i].n2);
+    }
+    return true;
+}
+
 int main(int argc, char** argv) {
     // 使い方: ./render [SPP] [幅] [高さ] [icon] [-o 出力ファイル名]
     //   例: ./render 256 800 1200        … 従来どおり全体（日時-murasame.png）
@@ -943,6 +985,7 @@ int main(int argc, char** argv) {
         // 蝶の模様メッシュが本体の内側に埋まっているので、厚み方向に少し膨らませて表面に出す
         // （Blender 側で模様を本体より厚くすれば不要）
         double thick = (shape.name.find("Butterfly_Pattern") != std::string::npos) ? PATTERN_THICKEN : 1.0;
+        const size_t shape_first = tris.size();
         for (size_t f = 0; f < shape.mesh.num_face_vertices.size(); f++) {
             int fv = shape.mesh.num_face_vertices[f];
             if (fv != 3) { index_offset += fv; continue; }  // 三角形以外はスキップ
@@ -977,6 +1020,8 @@ int main(int argc, char** argv) {
             tris.push_back(tri);
             index_offset += 3;
         }
+        if (fix_inward_mesh(shape, tris, shape_first))
+            std::cout << "Fixed inward-facing mesh: " << shape.name << "（三角形の向きを裏返しました）" << std::endl;
     }
 
     double t_loaded = omp_get_wtime();
