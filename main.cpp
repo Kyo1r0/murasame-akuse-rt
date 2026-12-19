@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cmath>
+#include <complex>
 #include <cstdio>
 #include <cstdlib>
 #include <ctime>
@@ -51,6 +52,8 @@ struct Material {
     // 透過物の吸収（Beer–Lambert）。中を absorb_dist だけ進むと色がちょうど color になる
     //   0 なら従来どおり「入るときに color を1回掛ける」
     double absorb_dist = 0.0;
+    // 金属の複素屈折率 η + i·k（RGB の3波長ぶん）。k が全部 0 なら従来の Schlick（F0 = color）
+    Vec3 eta{0.0}, k{0.0};
 };
 
 struct Triangle {
@@ -369,6 +372,38 @@ double schlick(double cosine, double ref_idx) {
     return r0 + (1.0 - r0) * std::pow(1.0 - cosine, 5.0);
 }
 
+// ===== 導体（金属）のフレネル =====
+//   金属は屈折率が複素数 η + i·k（k = 消衰係数：中に入った光がすぐ吸われる強さ）。
+//   誘電体と同じフレネルの式に複素数を入れると、金属の「正面の色」と「斜めでの色の変わり方」が出る。
+//   参考: PBRT v4 9.3.6「The Fresnel Equations for Conductors」(FrComplex)
+double fresnel_conductor(double cos_i, double eta, double k) {
+    using C = std::complex<double>;
+    cos_i = std::clamp(cos_i, 0.0, 1.0);
+    C e(eta, k);
+    double sin2_i = 1.0 - cos_i * cos_i;
+    C sin2_t = sin2_i / (e * e);
+    C cos_t = std::sqrt(1.0 - sin2_t);
+    C r_parl = (e * cos_i - cos_t) / (e * cos_i + cos_t);
+    C r_perp = (cos_i - e * cos_t) / (cos_i + e * cos_t);
+    return (std::norm(r_parl) + std::norm(r_perp)) * 0.5;
+}
+Vec3 fresnel_conductor(double cos_i, const Vec3& eta, const Vec3& k) {
+    return {fresnel_conductor(cos_i, eta.x, k.x), fresnel_conductor(cos_i, eta.y, k.y),
+            fresnel_conductor(cos_i, eta.z, k.z)};
+}
+// 「正面の色 r」と「縁の色味 g」から η, k を作る（Gulbrandsen 2014, "Artist Friendly Metallic Fresnel", JCGT）
+//   r = 真正面から見たときの反射率（= 今までの金の color）、g = 斜めから見たときの色の残り方（1 で縁まで r に近い）
+//   正面の色を変えずに、物理的な斜めの変化だけを入れられる
+void artist_to_conductor(double r, double g, double& eta, double& k) {
+    r = std::clamp(r, 0.0, 0.999);   // r = 1 だと η の式が割り算 0 になる
+    double sr = std::sqrt(r);
+    double n_min = (1.0 - r) / (1.0 + r);       // k が最大になる側
+    double n_max = (1.0 + sr) / (1.0 - sr);     // k = 0（誘電体）側
+    eta = g * n_min + (1.0 - g) * n_max;
+    double k2 = (r * (eta + 1.0) * (eta + 1.0) - (eta - 1.0) * (eta - 1.0)) / (1.0 - r);
+    k = std::sqrt(std::max(0.0, k2));
+}
+
 // sRGB (0-255) → リニア色。画面で選んだ色をそのまま使えるようにする
 Vec3 srgb(int r, int g, int b) {
     auto f = [](int c) { return std::pow(c / 255.0, 2.2); };
@@ -385,6 +420,19 @@ constexpr double SATURATION   = 1.10;  // 彩度（1.0 で無補正）
 //   宝石の厚みは 0.1 前後だが、屈折率 1.65 だと全反射で中を何往復もするので、光の道のりはその何倍にもなる
 //   小さくするほど濃く・赤寄りになる（緑が先に吸われるので、長い道のりほど赤が残る）
 constexpr double GEM_ABSORB_DIST = 1.2;
+// 金のフレネルの計算方法（-DMURASAME_METAL_FRESNEL=0/1/2 で切り替え）
+//   0 = 従来の Schlick 近似（F0 = 金の color、斜めほど白に近づく）
+//   1 = 導体フレネル。正面の色は color のまま、縁の色味は実測の金から求めた値（Gulbrandsen 2014）【既定】
+//   2 = 導体フレネル。実測の金の η, k をそのまま使う（正面の色も実測値 ≒ (0.97, 0.80, 0.32) になる）
+#ifndef MURASAME_METAL_FRESNEL
+#define MURASAME_METAL_FRESNEL 1
+#endif
+constexpr int METAL_FRESNEL = MURASAME_METAL_FRESNEL;
+// 金の複素屈折率（R≈650nm, G≈550nm, B≈450nm 付近の代表値。Mitsuba などの RGB 用の値と同じ）
+const Vec3 GOLD_ETA(0.143, 0.374, 1.442);
+const Vec3 GOLD_K  (3.983, 2.385, 1.603);
+// 上の実測値を Gulbrandsen の (r, g) に直したときの g（縁の色味）。青だけ 0.70 → 斜めで青が戻ってくる量が控えめ
+const Vec3 GOLD_EDGE_TINT(0.999, 0.985, 0.703);
 // ===== イラスト風の見た目 =====
 // make ILLUST=0（または -DMURASAME_ILLUST=0）で写実寄りの計算に切り替えられる
 #ifndef MURASAME_ILLUST
@@ -602,8 +650,14 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
             // 重み = F(wi·m) · G2 / G1(wo)（VNDF で引くと D と余弦と pdf が打ち消し合う）
             double lo = smith_lambda(wo_l, alpha), li = smith_lambda(wi_l, alpha);
             double g2_over_g1 = (1.0 + lo) / (1.0 + lo + li);
-            double f5 = std::pow(1.0 - std::clamp(wi_l.dot(m_l), 0.0, 1.0), 5.0);
-            Vec3 fresnel = mat.color + (Vec3(1.0) - mat.color) * f5;   // Schlick：F0 = 金属の色、斜めほど白っぽく
+            double cos_h = std::clamp(wi_l.dot(m_l), 0.0, 1.0);   // 微小面に対する入射角の余弦
+            Vec3 fresnel;
+            if (mat.k.x + mat.k.y + mat.k.z > 0.0) {
+                fresnel = fresnel_conductor(cos_h, mat.eta, mat.k);   // 複素屈折率の導体フレネル
+            } else {
+                double f5 = std::pow(1.0 - cos_h, 5.0);
+                fresnel = mat.color + (Vec3(1.0) - mat.color) * f5;   // Schlick：F0 = 金属の色、斜めほど白っぽく
+            }
             throughput = throughput * fresnel * g2_over_g1;
             r = {rec.pos + gn * 1e-4, next_dir};
             specular_path = true;
@@ -839,6 +893,14 @@ int main(int argc, char** argv) {
             // 金ビーズ：金属は color がそのまま反射色になる
             mat.color = Vec3(1.00, 0.66, 0.22);
             mat.metallic = 1.0; mat.roughness = 0.18;
+            if (METAL_FRESNEL == 1) {
+                double e[3], kk[3];
+                for (int c = 0; c < 3; ++c) artist_to_conductor(mat.color[c], GOLD_EDGE_TINT[c], e[c], kk[c]);
+                mat.eta = Vec3(e[0], e[1], e[2]); mat.k = Vec3(kk[0], kk[1], kk[2]);
+            } else if (METAL_FRESNEL == 2) {
+                mat.eta = GOLD_ETA; mat.k = GOLD_K;
+                mat.color = fresnel_conductor(1.0, GOLD_ETA, GOLD_K);   // ハイライトの色味なども実測の正面色に揃える
+            }
         } else if (has("Gem")) {
             // ピンクの宝石（透過）
             mat.color = srgb(245, 150, 200);
