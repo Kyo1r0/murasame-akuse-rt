@@ -372,6 +372,20 @@ double schlick(double cosine, double ref_idx) {
     return r0 + (1.0 - r0) * std::pow(1.0 - cosine, 5.0);
 }
 
+// 誘電体（ガラス・宝石）の正確なフレネル反射率。eta = 進む先の屈折率 / 今いる側の屈折率
+//   cos_i は境界の法線と入射側の向きの余弦（> 0）。全反射なら 1
+//   参考: PBRT v4 9.3.1「The Fresnel Equations」(FrDielectric)
+double fresnel_dielectric(double cos_i, double eta) {
+    cos_i = std::clamp(cos_i, -1.0, 1.0);
+    if (cos_i < 0.0) { eta = 1.0 / eta; cos_i = -cos_i; }
+    double sin2_t = (1.0 - cos_i * cos_i) / (eta * eta);
+    if (sin2_t >= 1.0) return 1.0;
+    double cos_t = std::sqrt(1.0 - sin2_t);
+    double r_parl = (eta * cos_i - cos_t) / (eta * cos_i + cos_t);
+    double r_perp = (cos_i - eta * cos_t) / (cos_i + eta * cos_t);
+    return (r_parl * r_parl + r_perp * r_perp) * 0.5;
+}
+
 // ===== 導体（金属）のフレネル =====
 //   金属は屈折率が複素数 η + i·k（k = 消衰係数：中に入った光がすぐ吸われる強さ）。
 //   誘電体と同じフレネルの式に複素数を入れると、金属の「正面の色」と「斜めでの色の変わり方」が出る。
@@ -617,19 +631,34 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
             }
         }
 
-        // 1. ガラス・宝石の屈折（スネルの法則 + フレネル反射）
+        // 1. ガラス・宝石の屈折：GGX の粗い誘電体（Walter et al. 2007）
+        //    金属と同じく「見えている微小面の法線 m」を VNDF で1つ引き、その m に対して
+        //    正確な誘電体フレネル F(wo·m) の確率で反射、残りで屈折（スネル）する。
+        //    重み = G2/G1(wo)（D と pdf は打ち消し合う）。roughness を上げるとすりガラスになる
         if (mat.transmission > 0.0 && rng.next() < mat.transmission) {
-            double ratio = front_face ? (1.0 / mat.ior) : mat.ior;
-            double cos_theta = std::min((-unit_d).dot(n), 1.0);
-            double sin_theta = std::sqrt(std::max(0.0, 1.0 - cos_theta * cos_theta));
-            Vec3 next_dir;
+            double eta = front_face ? mat.ior : 1.0 / mat.ior;   // 進む先 / 今いる側 の屈折率の比
+            double alpha = std::max(1e-3, mat.roughness * mat.roughness);
+            Vec3 t, b;
+            onb(n, t, b);
+            Vec3 wo_l((-unit_d).dot(t), (-unit_d).dot(b), (-unit_d).dot(n));
+            if (wo_l.z <= 0.0) wo_l.z = 1e-4;
+            wo_l = wo_l.normalize();
+            double u1 = rng.next(), u2 = rng.next();
+            Vec3 m_l = sample_ggx_vndf(wo_l, alpha, u1, u2);
+            double F = fresnel_dielectric(wo_l.dot(m_l), eta);
+            Vec3 wi_l;
             bool reflected = false;
-            if (ratio * sin_theta > 1.0 || schlick(cos_theta, ratio) > rng.next()
-                || !refract(unit_d, n, ratio, next_dir)) {
-                next_dir = reflect(unit_d, n);
+            if (rng.next() < F || !refract(-wo_l, m_l, 1.0 / eta, wi_l)) {
+                wi_l = reflect(-wo_l, m_l);
                 reflected = true;
+                if (wi_l.z <= 0.0) break;          // 微小面で反射して表面の下へ → 遮られる
+            } else if (wi_l.z >= 0.0) {
+                break;                              // 屈折したのに表面の上へ出る → 遮られる
             }
-            next_dir = (next_dir + rng.in_unit_sphere() * (mat.roughness * 0.2)).normalize();
+            double lo = smith_lambda(wo_l, alpha);
+            double li = smith_lambda(Vec3(wi_l.x, wi_l.y, std::abs(wi_l.z)), alpha);
+            throughput = throughput * ((1.0 + lo) / (1.0 + lo + li));
+            Vec3 next_dir = (t * wi_l.x + b * wi_l.y + n * wi_l.z).normalize();
             // absorb_dist が無いときの近似：色が付くのは中に入るときだけ（出るときにも掛けると濃く濁る）
             if (!reflected && front_face && mat.absorb_dist <= 0.0) throughput = throughput * mat.color;
             Vec3 offset = (next_dir.dot(gn) > 0 ? gn : -gn) * 1e-4;
