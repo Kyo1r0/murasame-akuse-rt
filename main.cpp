@@ -55,6 +55,8 @@ struct Material {
     // 透過物の吸収（Beer–Lambert）。中を absorb_dist だけ進むと色がちょうど color になる
     //   0 なら従来どおり「入るときに color を1回掛ける」
     double absorb_dist = 0.0;
+    // 分散（波長で屈折率が変わる）の強さ = アッベ数。0 なら分散なし。小さいほど虹色が強い
+    double abbe = 0.0;
     // 金属の複素屈折率 η + i·k（RGB の3波長ぶん）。k が全部 0 なら従来の Schlick（F0 = color）
     Vec3 eta{0.0}, k{0.0};
     // 粗い金属のマルチスキャッタリング補正用（金属だけ。GGXEnergy は下で定義）
@@ -443,7 +445,27 @@ constexpr double SATURATION   = 1.10;  // 彩度（1.0 で無補正）
 //   小さくするほど濃く・赤寄りになる（緑が先に吸われるので、長い道のりほど赤が残る）
 //   ※以前の 1.2 は、宝石のメッシュが裏返しだったせいで「カメラからの距離（約 6.5）」で吸収していた頃の値
 constexpr double GEM_ABSORB_DIST = 0.06;
-constexpr double CLEARCOAT_IOR   = 1.5;   // クリアコート（塗膜）の屈折率。正面の反射率は約 4%
+constexpr double CLEARCOAT_IOR   = 1.5;
+// 宝石の分散（虹色のきらめき）。make DISPERSION=1（-DMURASAME_DISPERSION=1）で有効【既定はオフ】
+//   光線ごとに R/G/B のどれか1色だけを運び（重み 3 倍）、その色の波長での屈折率で曲げる
+//   屈折率は Cauchy の式 n(λ) = A + B/λ²。B はアッベ数 V = (n_d − 1)/(n_F − n_C) から決める
+//   色ごとにばらばらな向きへ曲がるぶん色のノイズが増えるので、SPP を多めに
+#ifndef MURASAME_DISPERSION
+#define MURASAME_DISPERSION 0
+#endif
+constexpr bool   DISPERSION = MURASAME_DISPERSION != 0;
+#ifndef MURASAME_GEM_ABBE
+#define MURASAME_GEM_ABBE 30.0
+#endif
+constexpr double GEM_ABBE = MURASAME_GEM_ABBE;   // 参考: ダイヤモンド 55、鉛ガラス 30 前後、ルチル 10 未満
+constexpr double WAVELENGTH_NM[3] = {650.0, 550.0, 450.0};   // R, G, B の代表波長
+// 中心（550nm）での屈折率 n とアッベ数 V から、波長 λ での屈折率（Cauchy の式）
+inline double cauchy_ior(double n, double abbe, double lambda_nm) {
+    if (abbe <= 0.0) return n;
+    const double F = 486.1, C = 656.3;   // フラウンホーファー線（F 線: 青、C 線: 赤）
+    double B = (n - 1.0) / abbe / (1.0 / (F * F) - 1.0 / (C * C));
+    return n + B * (1.0 / (lambda_nm * lambda_nm) - 1.0 / (550.0 * 550.0));
+}   // クリアコート（塗膜）の屈折率。正面の反射率は約 4%
 // 金のフレネルの計算方法（-DMURASAME_METAL_FRESNEL=0/1/2 で切り替え）
 //   0 = 従来の Schlick 近似（F0 = 金の color、斜めほど白に近づく）
 //   1 = 導体フレネル。正面の色は color のまま、縁の色味は実測の金から求めた値（Gulbrandsen 2014）【既定】
@@ -630,6 +652,7 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
     Vec3 throughput(1.0);
     Vec3 radiance(0.0);
     bool specular_path = true;   // カメラから直接 or 鏡面反射で来た光線か
+    int wl = -1;                 // 分散: この光線が運んでいる色（-1 = まだ全色、0/1/2 = R/G/B だけ）
 
     for (int depth = 0; depth < max_depth; ++depth) {
         HitRecord rec;
@@ -687,7 +710,16 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
         //    正確な誘電体フレネル F(wo·m) の確率で反射、残りで屈折（スネル）する。
         //    重み = G2/G1(wo)（D と pdf は打ち消し合う）。roughness を上げるとすりガラスになる
         if (mat.transmission > 0.0 && rng.next() < mat.transmission) {
-            double eta = front_face ? mat.ior : 1.0 / mat.ior;   // 進む先 / 今いる側 の屈折率の比
+            double ior = mat.ior;
+            if (DISPERSION && mat.abbe > 0.0) {
+                // 初めて分散する物に当たったら、運ぶ色を1つ選ぶ（3色を均等に → 重み 3 で期待値は同じ）
+                if (wl < 0) {
+                    wl = std::min(2, (int)(rng.next() * 3.0));
+                    throughput = throughput * Vec3(wl == 0 ? 3.0 : 0.0, wl == 1 ? 3.0 : 0.0, wl == 2 ? 3.0 : 0.0);
+                }
+                ior = cauchy_ior(mat.ior, mat.abbe, WAVELENGTH_NM[wl]);
+            }
+            double eta = front_face ? ior : 1.0 / ior;   // 進む先 / 今いる側 の屈折率の比
             double alpha = std::max(1e-3, mat.roughness * mat.roughness);
             Vec3 t, b;
             onb(n, t, b);
@@ -1085,6 +1117,7 @@ int main(int argc, char** argv) {
             mat.color = srgb(245, 150, 200);
             mat.transmission = 0.92; mat.roughness = 0.03; mat.ior = 1.65;
             mat.absorb_dist = GEM_ABSORB_DIST;
+            mat.abbe = DISPERSION ? GEM_ABBE : 0.0;
         } else if (has("Butterfly_Purple")) {
             // 蝶の本体：濃い紫のエナメル（不透明）
             mat.color = srgb(52, 28, 92);
