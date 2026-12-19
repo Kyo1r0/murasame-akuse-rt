@@ -436,6 +436,7 @@ constexpr double SATURATION   = 1.10;  // 彩度（1.0 で無補正）
 //   小さくするほど濃く・赤寄りになる（緑が先に吸われるので、長い道のりほど赤が残る）
 //   ※以前の 1.2 は、宝石のメッシュが裏返しだったせいで「カメラからの距離（約 6.5）」で吸収していた頃の値
 constexpr double GEM_ABSORB_DIST = 0.06;
+constexpr double CLEARCOAT_IOR   = 1.5;   // クリアコート（塗膜）の屈折率。正面の反射率は約 4%
 // 金のフレネルの計算方法（-DMURASAME_METAL_FRESNEL=0/1/2 で切り替え）
 //   0 = 従来の Schlick 近似（F0 = 金の color、斜めほど白に近づく）
 //   1 = 導体フレネル。正面の色は color のまま、縁の色味は実測の金から求めた値（Gulbrandsen 2014）【既定】
@@ -695,16 +696,34 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
         }
         // 3. 拡散反射（ランバートBRDF + クリアコート風スペキュラ）
         else {
-            double fresnel = schlick(std::max(0.0, (-unit_d).dot(n)), 1.45);
-            // イラスト風ではツヤは直接描いたハイライトで表すので、確率的な映り込みはしない
-            if (!ILLUST && rng.next() < fresnel * mat.clearcoat) {
-                // ツヤ成分：白い映り込み（色は掛けない）
-                Vec3 next_dir = (reflect(unit_d, n) + rng.in_unit_sphere() * (mat.roughness * 0.5)).normalize();
-                if (next_dir.dot(gn) <= 0) break;
-                r = {rec.pos + gn * 1e-4, next_dir};
-                // イラスト風ではハイライトを直接描くので、ツヤの映り込みには空だけを映す（白い粒の原因を断つ）
-                specular_path = !ILLUST;
-            } else {
+            // クリアコート（表面の透明な塗膜）：GGX の微小面で反射する層（写実モードだけ）
+            //   微小面の法線 m を VNDF で引き、塗膜（屈折率 1.5）のフレネル F(wo·m) × clearcoat の確率で
+            //   白い映り込み（色は掛けない）、残りは下の色の層（ランバート）へ。重み = G2/G1
+            //   イラスト風ではツヤは直接描いたハイライトで表すので、確率的な映り込みはしない
+            //   参考: PBRT v4 14.3「Layered BxDFs」（ここでは層の間の往復は省いた簡易版）
+            bool coat = false;
+            if (!ILLUST && mat.clearcoat > 0.0) {
+                double alpha = std::max(1e-3, mat.roughness * mat.roughness);
+                Vec3 t, b;
+                onb(n, t, b);
+                Vec3 wo_l((-unit_d).dot(t), (-unit_d).dot(b), (-unit_d).dot(n));
+                if (wo_l.z <= 0.0) wo_l.z = 1e-4;
+                wo_l = wo_l.normalize();
+                double u1 = rng.next(), u2 = rng.next();
+                Vec3 m_l = sample_ggx_vndf(wo_l, alpha, u1, u2);
+                if (rng.next() < fresnel_dielectric(wo_l.dot(m_l), CLEARCOAT_IOR) * mat.clearcoat) {
+                    coat = true;
+                    Vec3 wi_l = reflect(-wo_l, m_l);
+                    if (wi_l.z <= 0.0) break;
+                    Vec3 next_dir = (t * wi_l.x + b * wi_l.y + n * wi_l.z).normalize();
+                    if (next_dir.dot(gn) <= 0) break;
+                    double lo = smith_lambda(wo_l, alpha), li = smith_lambda(wi_l, alpha);
+                    throughput = throughput * ((1.0 + lo) / (1.0 + lo + li));
+                    r = {rec.pos + gn * 1e-4, next_dir};
+                    specular_path = true;
+                }
+            }
+            if (!coat) {
                 // ライトを直接計算する（キー：イラスト風に明暗2段階、リム：やわらかく）
                 // 光の強さは、以前の「空のライト」と同じ明るさになるように換算している
                 double ndk = n.dot(KEY_DIR);
