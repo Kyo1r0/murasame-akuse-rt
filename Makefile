@@ -2,6 +2,7 @@
 #   make              … ビルド（README と同じ g++ -O3 -march=native -fopenmp -std=c++17）
 #   make ILLUST=0     … 写実寄りモード（イラスト風の陰影・輪郭を使わない計算）でビルド
 #   make METAL_FRESNEL=0 … 金のフレネルを従来の Schlick 近似に（1 = 導体フレネル【既定】、2 = 実測の金の n,k）
+#   make DENOISE=1 … 描画後に À-Trous デノイズをかける（既定 0 = かけない）
 #   make icon         … 低解像度のお試しアイコン（8spp 256x256、test-icon.png）
 #   make full         … 低解像度のお試し全体（8spp 200x300、test-full.png）
 #   make heatmap      … BVH 走査コストのヒートマップ（test-heatmap.png）
@@ -12,12 +13,13 @@ CXX      ?= g++
 CXXFLAGS ?= -O3 -march=native -fopenmp -std=c++17
 ILLUST   ?= 1
 METAL_FRESNEL ?= 1
+DENOISE  ?= 0
 SPP      ?= 8
 TARGET   := raytracer
 
-# ILLUST や METAL_FRESNEL を変えたら作り直す（前回のビルド設定をファイルに残して比べる）
+# ILLUST・METAL_FRESNEL・DENOISE を変えたら作り直す（前回のビルド設定をファイルに残して比べる）
 BUILD_CFG := .build-config
-DEFS      := -DMURASAME_ILLUST=$(ILLUST) -DMURASAME_METAL_FRESNEL=$(METAL_FRESNEL)
+DEFS      := -DMURASAME_ILLUST=$(ILLUST) -DMURASAME_METAL_FRESNEL=$(METAL_FRESNEL) -DMURASAME_DENOISE=$(DENOISE)
 CFG_NOW   := $(CXX) $(CXXFLAGS) $(DEFS)
 $(shell [ "$$(cat $(BUILD_CFG) 2>/dev/null)" = "$(CFG_NOW)" ] || echo "$(CFG_NOW)" > $(BUILD_CFG))
 
