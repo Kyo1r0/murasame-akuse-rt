@@ -1,0 +1,14 @@
+# BVH 構築時間 [ms]（32x32 icon 1spp で起動、"built in" の値を5回）。newmain = 変更前（直列）、new = 変更後（OpenMP タスク）
+# --presplit=0 の行は「分けない」（引数なし = 既定で実行）。CPU 2コアのクラウド VM
+--presplit=0 t=1 newmain: 62 56 45 45 47
+--presplit=0 t=1 new: 45 60 47 60 48
+--presplit=0 t=2 newmain: 48 44 44 44 46
+--presplit=0 t=2 new: 38 39 47 41 41
+--presplit t=1 newmain: 516 493 498 512 518
+--presplit t=1 new: 516 506 589 513 499
+--presplit t=2 newmain: 493 569 520 500 493
+--presplit t=2 new: 287 310 302 302 304
+--presplit=4 t=1 newmain: 1289 1259 1314 1273 1306
+--presplit=4 t=1 new: 1402 1474 1352 1396 1347
+--presplit=4 t=2 newmain: 1750 1705 1387 1308 1514
+--presplit=4 t=2 new: 912 893 899 907 935
