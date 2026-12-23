@@ -363,6 +363,74 @@ struct RNG {
     }
 };
 
+// ===== ピクセルフィルタ（-DMURASAME_PIXEL_FILTER=0/1/2/3 で切り替え）=====
+//   0 = Box（ピクセルの中で一様。従来どおり）【既定】
+//   1 = Tent（三角形、半径 1 px）
+//   2 = Gaussian（半径 1.5 px、σ = 0.5 px。PBRT v4 の既定のフィルタ）
+//   3 = Blackman-Harris（半径 1.5 px。Cycles の既定と同じ形の窓関数）
+// 重みを掛けて周りのピクセルに足し込む（splat）代わりに、フィルタの形どおりにサンプル位置をばらまく
+// 「フィルタ重点サンプリング」（PBRT v4 8.8.3 の FilterSampler）。フィルタが正の値だけなら重みはいつも 1 なので、
+// 今までどおり「そのピクセルのサンプルの平均」で済み、ピクセルごとに独立したまま（タイル並列・ピクセルごとの乱数と相性が良い）
+#ifndef MURASAME_PIXEL_FILTER
+#define MURASAME_PIXEL_FILTER 0
+#endif
+constexpr int PIXEL_FILTER = MURASAME_PIXEL_FILTER;
+static_assert(PIXEL_FILTER >= 0 && PIXEL_FILTER <= 3, "MURASAME_PIXEL_FILTER は 0〜3");
+
+// 1次元のフィルタの形 f(t)（t はピクセル中心からのずれ、px）。2次元は f(x)·f(y) の積（分離可能）
+constexpr double FILTER_RADIUS = PIXEL_FILTER == 1 ? 1.0 : PIXEL_FILTER >= 2 ? 1.5 : 0.5;
+double filter_1d(double t) {
+    const double r = FILTER_RADIUS;
+    if (std::abs(t) >= r) return 0.0;
+    switch (PIXEL_FILTER) {
+    case 1: return 1.0 - std::abs(t);
+    case 2: {   // PBRT v4 の Gaussian: 半径の所で 0 になるよう、端の値を引く
+        const double s = 0.5;
+        auto g = [s](double x) { return std::exp(-x * x / (2 * s * s)); };
+        return std::max(0.0, g(t) - g(r));
+    }
+    case 3: {   // Blackman-Harris（4項）。幅 2r の窓
+        const double u = (t + r) / (2 * r);
+        return 0.35875 - 0.48829 * std::cos(2 * PI * u) + 0.14128 * std::cos(4 * PI * u)
+             - 0.01168 * std::cos(6 * PI * u);
+    }
+    default: return 1.0;
+    }
+}
+
+// f(t) の形どおりに t を引くための表（累積分布 CDF を細かく区切って逆引きする）
+struct FilterTable {
+    static constexpr int N = 1024;
+    double cdf[N + 1];
+    FilterTable() {
+        const double r = FILTER_RADIUS, dt = 2 * r / N;
+        cdf[0] = 0;
+        for (int i = 0; i < N; ++i) {   // 台形公式で積分
+            double a = -r + i * dt, b = a + dt;
+            cdf[i + 1] = cdf[i] + 0.5 * (filter_1d(a) + filter_1d(b)) * dt;
+        }
+        for (int i = 1; i <= N; ++i) cdf[i] /= cdf[N];
+    }
+    // u ∈ [0,1) → t ∈ [-r, r)。区間の中は直線で補間（f を区分線形とみなした逆関数の近似）
+    double sample(double u) const {
+        int lo = int(std::upper_bound(cdf, cdf + N + 1, u) - cdf) - 1;
+        lo = std::clamp(lo, 0, N - 1);
+        double w = cdf[lo + 1] - cdf[lo];
+        double f = w > 0 ? (u - cdf[lo]) / w : 0.5;
+        return -FILTER_RADIUS + (lo + f) * (2 * FILTER_RADIUS / N);
+    }
+};
+
+// ピクセルの左上を 0 とした、サンプル位置のずれ（px）。乱数はどのフィルタでも1軸につき1個だけ使う
+double pixel_jitter(RNG& rng) {
+    double u = rng.next();
+    if constexpr (PIXEL_FILTER == 0) return u;                       // 従来どおり（出力も完全一致）
+    if constexpr (PIXEL_FILTER == 1)                                 // 三角形は逆関数が式で書ける
+        return 0.5 + (u < 0.5 ? std::sqrt(2 * u) - 1 : 1 - std::sqrt(2 - 2 * u));
+    static const FilterTable table;
+    return 0.5 + table.sample(u);
+}
+
 Vec3 reflect(const Vec3& v, const Vec3& n) { return v - n * (2.0 * v.dot(n)); }
 
 bool refract(const Vec3& uv, const Vec3& n, double etai_over_etat, Vec3& refracted) {
@@ -1290,8 +1358,9 @@ int main(int argc, char** argv) {
                 Vec3 col(0);
                 int hits = 0;   // カメラから直接モデルに当たったサンプル数（背景との境界のアンチエイリアス用）
                 for (int s = 0; s < SPP; ++s) {
-                    double u = ((x + rng.next()) / W * 2.0 - 1.0) * half_w;
-                    double v = ((1.0 - (y + rng.next()) / H) * 2.0 - 1.0) * half_h;
+                    // サンプル位置はピクセルフィルタの形どおりにばらまく（Box なら従来どおりピクセル内で一様）
+                    double u = ((x + pixel_jitter(rng)) / W * 2.0 - 1.0) * half_w;
+                    double v = ((1.0 - (y + pixel_jitter(rng)) / H) * 2.0 - 1.0) * half_h;
                     Vec3 dir = (forward + right * u + up * v).normalize();
                     Vec3 c;
                     if (ICON) {
