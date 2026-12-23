@@ -2,6 +2,11 @@
 #   make              … ビルド（README と同じ g++ -O3 -march=native -fopenmp -std=c++17）
 #   make ILLUST=0     … 写実寄りモード（イラスト風の陰影・輪郭を使わない計算）でビルド
 #   make METAL_FRESNEL=0 … 金のフレネルを従来の Schlick 近似に（1 = 導体フレネル【既定】、2 = 実測の金の n,k）
+#   make METAL_MS=0   … 粗い金属のマルチスキャッタリング補正を切る（1 = 補正あり【既定】）
+#   make DISPERSION=1 … 宝石の分散（R/G/B の3波長で屈折率を変える。虹色のきらめき）を有効に（既定 0）
+#   make furnace      … 白い炉のテスト（GGX が失うエネルギー E(μ) と、補正後に 1 に戻るかを表示）
+#   make PIXEL_FILTER=3 … ピクセルフィルタ（0 = Box【既定】、1 = Tent、2 = Gaussian、3 = Blackman-Harris）
+#   make DENOISE=1 … 描画後に À-Trous デノイズをかける（既定 0 = かけない）
 #   make icon         … 低解像度のお試しアイコン（8spp 256x256、test-icon.png）
 #   make full         … 低解像度のお試し全体（8spp 200x300、test-full.png）
 #   make heatmap      … BVH 走査コストのヒートマップ（test-heatmap.png）
@@ -12,16 +17,20 @@ CXX      ?= g++
 CXXFLAGS ?= -O3 -march=native -fopenmp -std=c++17
 ILLUST   ?= 1
 METAL_FRESNEL ?= 1
+METAL_MS ?= 1
+DISPERSION ?= 0
+PIXEL_FILTER ?= 0
+DENOISE  ?= 0
 SPP      ?= 8
 TARGET   := raytracer
 
-# ILLUST や METAL_FRESNEL を変えたら作り直す（前回のビルド設定をファイルに残して比べる）
+# ILLUST や METAL_FRESNEL、PIXEL_FILTER、DENOISE などを変えたら作り直す（前回のビルド設定をファイルに残して比べる）
 BUILD_CFG := .build-config
-DEFS      := -DMURASAME_ILLUST=$(ILLUST) -DMURASAME_METAL_FRESNEL=$(METAL_FRESNEL)
+DEFS      := -DMURASAME_ILLUST=$(ILLUST) -DMURASAME_METAL_FRESNEL=$(METAL_FRESNEL) -DMURASAME_METAL_MS=$(METAL_MS) -DMURASAME_DISPERSION=$(DISPERSION) -DMURASAME_PIXEL_FILTER=$(PIXEL_FILTER) -DMURASAME_DENOISE=$(DENOISE)
 CFG_NOW   := $(CXX) $(CXXFLAGS) $(DEFS)
 $(shell [ "$$(cat $(BUILD_CFG) 2>/dev/null)" = "$(CFG_NOW)" ] || echo "$(CFG_NOW)" > $(BUILD_CFG))
 
-.PHONY: all icon full heatmap clean
+.PHONY: all icon full heatmap furnace clean
 
 all: $(TARGET)
 
@@ -37,5 +46,8 @@ full: $(TARGET)
 heatmap: $(TARGET)
 	./$(TARGET) 4 256 256 icon --heatmap -o test-heatmap.png
 
+furnace: main.cpp
+	$(CXX) $(CXXFLAGS) -DMURASAME_FURNACE_TEST main.cpp -o furnace-test && ./furnace-test
+
 clean:
-	rm -f $(TARGET) $(BUILD_CFG) test-icon.png test-full.png test-heatmap.png
+	rm -f $(TARGET) furnace-test $(BUILD_CFG) test-icon.png test-full.png test-heatmap.png
