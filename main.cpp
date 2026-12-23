@@ -228,18 +228,46 @@ public:
     std::vector<AABB> ref_box;     // tris[i] の参照が受け持つ箱（分けていなければ三角形の箱）
 
     // presplit > 0 なら、箱のムダがそれを超える三角形を事前に分割してから作る（Early Split Clipping）
+    //   構築は OpenMP で並列（2026-12-24）。分割は三角形ごと、木は「大きい部分木をタスクにする」形。
+    //   どのスレッドが何を作っても、できる木の形（どこで分けるか）は1スレッドのときと同じ。
+    //   変わるのはノードの番号の並びだけなので、描画結果はピクセル単位で同じになる
     void build(std::vector<Triangle>&& input_tris, double presplit = 0.0) {
         std::vector<Triangle> src = std::move(input_tris);
         num_input_tris = src.size();
+        const int n_src = (int)src.size();
+        // (1) 参照を作る。細長い三角形の分割は三角形ごとに独立なので並列に。
+        //     結果は三角形ごとの置き場にためて、最後に三角形の順に並べる（スレッド数で参照の順番が変わらない）
+        std::vector<std::vector<PrimRef>> split_out(n_src);
+        std::vector<char> is_split(n_src, 0);
+        if (presplit > 0.0) {
+            #pragma omp parallel for schedule(dynamic, 256)
+            for (int i = 0; i < n_src; ++i) {
+                if (triangle_bloat(src[i]) > presplit) {
+                    is_split[i] = 1;
+                    split_reference(src[i], i, presplit, split_out[i]);
+                }
+            }
+        }
         refs.clear();
-        refs.reserve(src.size());
-        for (int i = 0; i < (int)src.size(); ++i) {
-            if (presplit > 0.0 && triangle_bloat(src[i]) > presplit) split_reference(src[i], i, presplit);
+        size_t total = 0;
+        for (int i = 0; i < n_src; ++i) total += is_split[i] ? split_out[i].size() : 1;
+        refs.reserve(total);
+        for (int i = 0; i < n_src; ++i) {
+            if (is_split[i]) refs.insert(refs.end(), split_out[i].begin(), split_out[i].end());
             else refs.push_back({triangle_box(src[i]), src[i].centroid(), i});
         }
-        nodes.clear();
-        nodes.reserve(refs.size() * 2);
+        split_out.clear(); split_out.shrink_to_fit();
+        // (2) 木を作る。ノードは「n 個の参照から作る二分木のノード数は 2n−1 以下」なので先に確保しておき、
+        //     番号は atomic のカウンタで配る（push_back だと複数スレッドから同時に呼べない）
+        nodes.assign(std::max<size_t>(1, refs.size() * 2), BVHNode());
+        node_count.store(0);
+        max_depth_atomic.store(0);
+        #pragma omp parallel
+        #pragma omp single
         build_recursive(0, (int)refs.size(), 1);
+        nodes.resize(node_count.load());
+        nodes.shrink_to_fit();
+        max_depth = max_depth_atomic.load();
         // 葉が直接三角形を持つように並べ替える（走査は今までどおり tris[node.start + i] を見るだけ）
         tris.clear(); ref_tri.clear(); ref_box.clear();
         tris.reserve(refs.size());
@@ -265,11 +293,14 @@ public:
 private:
     static constexpr double COST_TRAVERSE = 1.0;   // ノード1つ調べるコスト（三角形1つを 1 とした相対値）
     std::vector<PrimRef> refs;   // 構築中だけ使う
+    std::atomic<int> node_count{0};          // 構築中: 次に配るノード番号
+    std::atomic<int> max_depth_atomic{0};    // 構築中: いちばん深い所（複数スレッドから更新する）
+    static constexpr int TASK_MIN_REFS = 4096;   // これより小さい部分木はタスクにせず、そのスレッドで続けて作る
 
     // 三角形を「箱のいちばん長い軸の真ん中」で切っていき、切り口ごとのぴったりした箱を参照として登録する
     //   斜めに長さ L・幅 w の針のような三角形なら、半分に切るたびに長さが半分 → 箱のムダもほぼ半分になる
     //   参考: Ernst & Greiner "Early Split Clipping for Bounding Volume Hierarchies" (2007)
-    void split_reference(const Triangle& t, int tri_index, double max_bloat) {
+    void split_reference(const Triangle& t, int tri_index, double max_bloat, std::vector<PrimRef>& out) const {
         struct Item { std::vector<Vec3> poly; int level; };
         std::vector<Item> stack;
         stack.push_back({{t.v0, t.v1, t.v2}, 0});
@@ -281,7 +312,7 @@ private:
             double area = polygon_area(it.poly);
             double bloat = area > 0 ? surface_area(b) / (2.0 * area) : 1e9;
             if (it.level >= PRESPLIT_MAX_LEVEL || bloat <= max_bloat || area <= 0) {
-                refs.push_back({b, (b.bmin + b.bmax) * 0.5, tri_index});
+                out.push_back({b, (b.bmin + b.bmax) * 0.5, tri_index});
                 continue;
             }
             Vec3 e = b.bmax - b.bmin;
@@ -293,9 +324,9 @@ private:
     }
 
     int build_recursive(int start, int end, int depth) {
-        max_depth = std::max(max_depth, depth);
-        int node_idx = (int)nodes.size();
-        nodes.emplace_back();
+        int md = max_depth_atomic.load(std::memory_order_relaxed);
+        while (depth > md && !max_depth_atomic.compare_exchange_weak(md, depth, std::memory_order_relaxed)) {}
+        int node_idx = node_count.fetch_add(1, std::memory_order_relaxed);
         AABB box, cbox;   // cbox = 代表点の範囲（ビンの割り当てに使う）
         for (int i = start; i < end; ++i) {
             box.expand(refs[i].box);
@@ -370,8 +401,17 @@ private:
             mid = (start + end) / 2;
         }
         nodes[node_idx].axis = axis;
-        int l = build_recursive(start, mid, depth + 1);
-        int r = build_recursive(mid, end, depth + 1);
+        int l, r;
+        if (count >= TASK_MIN_REFS) {
+            // 左の部分木は別のスレッドに任せ（タスク）、右は自分で作る。両方できるまで待つ
+            #pragma omp task shared(l) firstprivate(start, mid, depth)
+            l = build_recursive(start, mid, depth + 1);
+            r = build_recursive(mid, end, depth + 1);
+            #pragma omp taskwait
+        } else {
+            l = build_recursive(start, mid, depth + 1);
+            r = build_recursive(mid, end, depth + 1);
+        }
         nodes[node_idx].left = l;
         nodes[node_idx].right = r;
         return node_idx;
