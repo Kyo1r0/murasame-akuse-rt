@@ -1043,6 +1043,90 @@ double aces(double x) {
     return std::clamp((x * (a * x + b)) / (x * (c * x + d) + e), 0.0, 1.0);
 }
 
+// ---- デノイズ（エッジを止める À-Trous ウェーブレットフィルタ）----
+//   make DENOISE=1 で有効（既定 0 = 無効、出力は従来と完全一致）
+//   トーンマップ前の明るさ（線形）に、5x5 の B3 スプラインのぼかしを「穴あき（à trous）」で
+//   間隔 1, 2, 4, 8, 16 ピクセルと広げながら 5 回かける。重みは
+//     ・法線が違う   → 小さく（面の折れ目を残す）
+//     ・奥行きが違う → 小さく（重なった部品の境目を残す）
+//     ・部品（obj）が違う → 0（ビーズと鎖が混ざらない）
+//     ・明るさが違う → 小さく。ただし「そのピクセルがどれくらいノイズっぽいか（分散）」で割るので、
+//       ノイズの大きい所ほど強く、収束した所ほど弱くかかる
+//   参考: Dammertz et al. "Edge-Avoiding À-Trous Wavelet Transform for fast Global Illumination Filtering" (HPG 2010)
+//         Schied et al. "Spatiotemporal Variance-Guided Filtering"（SVGF, HPG 2017）の分散による重み
+#ifndef MURASAME_DENOISE
+#define MURASAME_DENOISE 0
+#endif
+constexpr bool   DENOISE    = MURASAME_DENOISE != 0;
+constexpr int    DN_ITER    = 5;       // 回数（間隔 1,2,4,…,2^(DN_ITER-1)）
+constexpr double DN_SIGMA_L = 4.0;     // 明るさの差の許容（標準偏差の何倍まで同じとみなすか、SVGF の値）
+constexpr double DN_SIGMA_N = 128.0;   // 法線の重み (n·n')^σ_n（SVGF の値）
+constexpr double DN_SIGMA_Z = 0.01;    // 奥行きの差の許容（奥行き × 距離[px] に対する割合）
+constexpr double DN_SIGMA_A = 0.05;    // アルベド（素材の色）の差の許容（模様と本体の境目を残す）
+
+struct GBuffer {               // カメラから見た1本目の交差（ピクセル中心）
+    std::vector<Vec3> normal;
+    std::vector<double> depth;
+    std::vector<int> id;       // obj 番号、-1 は背景（フィルタしない）
+    std::vector<Vec3> albedo;  // 素材の色（ピクセル内 2x2 の平均。境目のピクセルは中間の色になる）
+};
+
+inline double luminance(const Vec3& c) { return 0.2126 * c.x + 0.7152 * c.y + 0.0722 * c.z; }
+
+void denoise_atrous(int W, int H, std::vector<Vec3>& col, std::vector<double>& var, const GBuffer& g) {
+    static const double h[5] = {1.0 / 16, 1.0 / 4, 3.0 / 8, 1.0 / 4, 1.0 / 16};
+    std::vector<Vec3> col2(col.size());
+    std::vector<double> var2(var.size()), varf(var.size());
+    for (int it = 0; it < DN_ITER; ++it) {
+        const int step = 1 << it;
+        // 分散を 3x3 で少しならしてから使う（1ピクセルの分散の推定はそれ自体がノイズっぽいので）
+        #pragma omp parallel for schedule(dynamic, 4)
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                size_t i = (size_t)y * W + x;
+                double s = 0, ws = 0;
+                for (int dy = -1; dy <= 1; ++dy)
+                    for (int dx = -1; dx <= 1; ++dx) {
+                        int xx = x + dx, yy = y + dy;
+                        if (xx < 0 || yy < 0 || xx >= W || yy >= H) continue;
+                        size_t j = (size_t)yy * W + xx;
+                        if (g.id[j] != g.id[i]) continue;
+                        double w = h[dx + 2] * h[dy + 2];
+                        s += var[j] * w; ws += w;
+                    }
+                varf[i] = ws > 0 ? s / ws : var[i];
+            }
+        #pragma omp parallel for schedule(dynamic, 4)
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                size_t i = (size_t)y * W + x;
+                if (g.id[i] < 0) { col2[i] = col[i]; var2[i] = var[i]; continue; }
+                const double lp = luminance(col[i]);
+                const double sl = DN_SIGMA_L * std::sqrt(std::max(varf[i], 0.0)) + 1e-6;
+                Vec3 sum(0); double wsum = 0, vsum = 0;
+                for (int ky = -2; ky <= 2; ++ky)
+                    for (int kx = -2; kx <= 2; ++kx) {
+                        int xx = x + kx * step, yy = y + ky * step;
+                        if (xx < 0 || yy < 0 || xx >= W || yy >= H) continue;
+                        size_t j = (size_t)yy * W + xx;
+                        if (g.id[j] != g.id[i]) continue;
+                        double dist = step * std::sqrt((double)(kx * kx + ky * ky));
+                        double wn = std::pow(std::max(0.0, g.normal[i].dot(g.normal[j])), DN_SIGMA_N);
+                        double wz = std::exp(-std::abs(g.depth[i] - g.depth[j]) / (DN_SIGMA_Z * g.depth[i] * dist + 1e-9));
+                        double wl = std::exp(-std::abs(lp - luminance(col[j])) / sl);
+                        Vec3 da = g.albedo[i] - g.albedo[j];
+                        double wa = std::exp(-std::max({std::abs(da.x), std::abs(da.y), std::abs(da.z)}) / DN_SIGMA_A);
+                        double w = h[kx + 2] * h[ky + 2] * wn * wz * wl * wa;
+                        if (j == i) w = h[2] * h[2];       // 自分自身の重みは必ず残す
+                        sum = sum + col[j] * w; wsum += w; vsum += w * w * var[j];
+                    }
+                col2[i] = sum / wsum;
+                var2[i] = vsum / (wsum * wsum);   // 重み付き平均の分散（独立とみなす）→ 次の回はより弱くかかる
+            }
+        col.swap(col2); var.swap(var2);
+    }
+}
+
 // 閉じたメッシュの三角形が「内向き」（裏返し）に作られていたら、向きをそろえて外向きにする
 //   透過物は「表から当たった = 入る」「裏から当たった = 出る」で屈折率の比と吸収を切り替えるので、
 //   三角形の巻き順が逆だと、カメラからのレイがいきなり「中から出る」扱いになる
@@ -1344,6 +1428,32 @@ int main(int argc, char** argv) {
     //   行単位より仕事の粒がそろい、重い所（蝶の中央）が1スレッドに偏りにくい。
     //   近いピクセルは BVH の同じノードを通るので、キャッシュにも乗りやすい（PBRT v4 1.3.4 も 16x16 のタイル）
     //   乱数はピクセルごとなので、タイルの大きさやスレッド数を変えても画像は同じ
+    // 1ピクセルの仕上げ（線形の明るさ → 彩度補正 → トーンマップ → 8bit）。デノイズするときは描画のあとにまとめて呼ぶ
+    auto finish_pixel = [&](int x, int y, Vec3 col, int hits) {
+                // 彩度補正
+                double lum = 0.2126 * col.x + 0.7152 * col.y + 0.0722 * col.z;
+                col = Vec3(lum) + (col - Vec3(lum)) * SATURATION;
+                col = {std::max(0.0, col.x), std::max(0.0, col.y), std::max(0.0, col.z)};
+
+                // ACES トーンマッピング + ガンマ補正 (2.2)
+                auto tonemap = [](double c) { return std::pow(aces(c), 1.0 / 2.2); };
+                size_t idx = ((size_t)y * W + x) * 3;
+                Vec3 out(tonemap(col.x), tonemap(col.y), tonemap(col.z));
+                if (ICON) {
+                    // 背景色は補正をかけずそのまま出す。モデルとの境界は当たった割合で混ぜる
+                    double a = (double)hits / SPP;
+                    Vec3 bg(ICON_BG[0] / 255.0, ICON_BG[1] / 255.0, ICON_BG[2] / 255.0);
+                    out = out * a + bg * (1.0 - a);
+                }
+                img[idx + 0] = (unsigned char)(std::clamp(out.x, 0.0, 1.0) * 255.99);
+                img[idx + 1] = (unsigned char)(std::clamp(out.y, 0.0, 1.0) * 255.99);
+                img[idx + 2] = (unsigned char)(std::clamp(out.z, 0.0, 1.0) * 255.99);
+    };
+    // デノイズ用: 線形の色・平均の分散・当たった数をとっておく
+    std::vector<Vec3> dn_col(DENOISE ? (size_t)W * H : 0);
+    std::vector<double> dn_var(DENOISE ? (size_t)W * H : 0);
+    std::vector<int> dn_hits(DENOISE ? (size_t)W * H : 0);
+
     constexpr int TILE = 16;
     const int tiles_x = (W + TILE - 1) / TILE, tiles_y = (H + TILE - 1) / TILE;
     const int n_tiles = tiles_x * tiles_y;
@@ -1356,6 +1466,7 @@ int main(int argc, char** argv) {
             for (int x = x0; x < x1; ++x) {
                 RNG rng = RNG::for_pixel(x, y);   // ピクセルごとに独立した乱数
                 Vec3 col(0);
+                double lum_sq = 0;   // デノイズ用: 明るさの2乗の和（分散の推定）
                 int hits = 0;   // カメラから直接モデルに当たったサンプル数（背景との境界のアンチエイリアス用）
                 for (int s = 0; s < SPP; ++s) {
                     // サンプル位置はピクセルフィルタの形どおりにばらまく（Box なら従来どおりピクセル内で一様）
@@ -1377,31 +1488,56 @@ int main(int argc, char** argv) {
                     double m = std::max({c.x, c.y, c.z});
                     if (m > 20.0) c = c * (20.0 / m);
                     col = col + c;
+                    if (DENOISE) { double l = luminance(c) * EXPOSURE; lum_sq += l * l; }
                 }
                 int n = ICON ? std::max(hits, 1) : SPP;
                 col = col / (double)n * EXPOSURE;
 
-                // 彩度補正
-                double lum = 0.2126 * col.x + 0.7152 * col.y + 0.0722 * col.z;
-                col = Vec3(lum) + (col - Vec3(lum)) * SATURATION;
-                col = {std::max(0.0, col.x), std::max(0.0, col.y), std::max(0.0, col.z)};
-
-                // ACES トーンマッピング + ガンマ補正 (2.2)
-                auto tonemap = [](double c) { return std::pow(aces(c), 1.0 / 2.2); };
-                size_t idx = ((size_t)y * W + x) * 3;
-                Vec3 out(tonemap(col.x), tonemap(col.y), tonemap(col.z));
-                if (ICON) {
-                    // 背景色は補正をかけずそのまま出す。モデルとの境界は当たった割合で混ぜる
-                    double a = (double)hits / SPP;
-                    Vec3 bg(ICON_BG[0] / 255.0, ICON_BG[1] / 255.0, ICON_BG[2] / 255.0);
-                    out = out * a + bg * (1.0 - a);
+                if (DENOISE) {
+                    // 平均の分散 = (E[L²] − E[L]²) / n
+                    size_t i = (size_t)y * W + x;
+                    double ml = luminance(col);
+                    dn_col[i] = col;
+                    dn_var[i] = std::max(0.0, lum_sq / n - ml * ml) / n;
+                    dn_hits[i] = hits;
+                    continue;
                 }
-                img[idx + 0] = (unsigned char)(std::clamp(out.x, 0.0, 1.0) * 255.99);
-                img[idx + 1] = (unsigned char)(std::clamp(out.y, 0.0, 1.0) * 255.99);
-                img[idx + 2] = (unsigned char)(std::clamp(out.z, 0.0, 1.0) * 255.99);
+                finish_pixel(x, y, col, hits);
             }
         }
         progress.unit_done();
+    }
+    if (DENOISE) {
+        double t_dn = omp_get_wtime();
+        GBuffer g;
+        g.normal.assign((size_t)W * H, Vec3(0));
+        g.depth.assign((size_t)W * H, INF);
+        g.id.assign((size_t)W * H, -1);
+        g.albedo.assign((size_t)W * H, Vec3(0));
+        #pragma omp parallel for schedule(dynamic, 4)
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                size_t i = (size_t)y * W + x;
+                // 法線・奥行き・部品はピクセル中心の1本で、アルベドは 2x2 の4本の平均で（背景は 0）
+                // ピクセル中心が背景なら、サンプルの一部が当たっていてもフィルタしない（id = -1 のまま）
+                for (int k = 0; k < 5; ++k) {
+                    double ox = k == 4 ? 0.5 : 0.25 + 0.5 * (k & 1), oy = k == 4 ? 0.5 : 0.25 + 0.5 * (k >> 1);
+                    double u = ((x + ox) / W * 2.0 - 1.0) * half_w;
+                    double v = ((1.0 - (y + oy) / H) * 2.0 - 1.0) * half_h;
+                    Vec3 dir = (forward + right * u + up * v).normalize();
+                    HitRecord rec;
+                    if (!bvh.hit({cam_pos, dir}, rec)) continue;
+                    if (k < 4) g.albedo[i] = g.albedo[i] + mats[rec.mat_id].color * 0.25;
+                    else { g.normal[i] = rec.normal; g.depth[i] = rec.t; g.id[i] = rec.obj; }
+                }
+            }
+        denoise_atrous(W, H, dn_col, dn_var, g);
+        for (int y = 0; y < H; ++y)
+            for (int x = 0; x < W; ++x) {
+                size_t i = (size_t)y * W + x;
+                finish_pixel(x, y, dn_col[i], dn_hits[i]);
+            }
+        std::printf("Denoise: À-Trous %d 回 (%.2f s)\n", DN_ITER, omp_get_wtime() - t_dn);
     }
     double t_traced = omp_get_wtime();
 
