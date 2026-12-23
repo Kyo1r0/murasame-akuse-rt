@@ -1,0 +1,4 @@
+filter=0 radius=0.50 mean=-0.0001 std(sampled)=0.2887 std(exact)=0.2887 hist max rel err(bins with p>0.1%)=0.005
+filter=1 radius=1.00 mean=-0.0002 std(sampled)=0.4083 std(exact)=0.4082 hist max rel err(bins with p>0.1%)=0.007
+filter=2 radius=1.50 mean=-0.0002 std(sampled)=0.4791 std(exact)=0.4790 hist max rel err(bins with p>0.1%)=0.013
+filter=3 radius=1.50 mean=-0.0002 std(sampled)=0.4156 std(exact)=0.4155 hist max rel err(bins with p>0.1%)=0.019
