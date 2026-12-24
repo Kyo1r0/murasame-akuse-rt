@@ -623,15 +623,87 @@ struct FilterTable {
     }
 };
 
-// ピクセルの左上を 0 とした、サンプル位置のずれ（px）。乱数はどのフィルタでも1軸につき1個だけ使う
-double pixel_jitter(RNG& rng) {
-    double u = rng.next();
+// ピクセルの左上を 0 とした、サンプル位置のずれ（px）。[0,1) の数 u を1軸につき1個だけ使う
+double pixel_jitter(double u) {
     if constexpr (PIXEL_FILTER == 0) return u;                       // 従来どおり（出力も完全一致）
     if constexpr (PIXEL_FILTER == 1)                                 // 三角形は逆関数が式で書ける
         return 0.5 + (u < 0.5 ? std::sqrt(2 * u) - 1 : 1 - std::sqrt(2 - 2 * u));
     static const FilterTable table;
     return 0.5 + table.sample(u);
 }
+
+// ===== ピクセル内のサンプル位置の並べ方（-DMURASAME_SAMPLER=0/1/2 で切り替え）=====
+//   0 = 独立な乱数（PCG32。従来どおり）【既定】
+//   1 = R2 列（Roberts 2018、黄金比の 2 次元版）+ ピクセルごとのランダムなずらし（Cranley–Patterson 回転）
+//   2 = Sobol 列の最初の 2 次元 + Owen スクランブル（Burley 2020 のハッシュ版、PBRT v4 の ZSobol/PaddedSobol と同系）
+// 低差異列は「s 番目のサンプルがどこに来るか」が前もって決まっていて、点どうしが重ならず均等に散らばる。
+// 輪郭（背景との境目・部品の境目）のように「ピクセルの中で値が段差になる」所では、
+// 誤差が 1/√N より速く（Sobol + Owen なら滑らかな所で ~N^-1.5、段差で ~N^-0.75）減る。
+// 今日はピクセル内の位置（2次元）だけ。レンズ（被写界深度）と反射の方向は従来どおり乱数。
+#ifndef MURASAME_SAMPLER
+#define MURASAME_SAMPLER 0
+#endif
+constexpr int SAMPLER = MURASAME_SAMPLER;
+static_assert(SAMPLER >= 0 && SAMPLER <= 2, "MURASAME_SAMPLER は 0〜2");
+
+inline uint32_t reverse_bits32(uint32_t x) {
+    x = ((x >> 1) & 0x55555555u) | ((x & 0x55555555u) << 1);
+    x = ((x >> 2) & 0x33333333u) | ((x & 0x33333333u) << 2);
+    x = ((x >> 4) & 0x0f0f0f0fu) | ((x & 0x0f0f0f0fu) << 4);
+    x = ((x >> 8) & 0x00ff00ffu) | ((x & 0x00ff00ffu) << 8);
+    return (x >> 16) | (x << 16);
+}
+// Laine–Karras 型の置換（Burley 2020 の改良定数）。下位ビットが上位ビットにだけ影響する
+// → ビットを反転してから使うと「上位ビットが下位ビットをかき混ぜる」= Owen スクランブル（入れ子の一様な置換）になる
+inline uint32_t lk_permute(uint32_t x, uint32_t seed) {
+    x += seed;
+    x ^= x * 0x6c50b47cu;
+    x ^= x * 0xb82f1e52u;
+    x ^= x * 0xc7afe638u;
+    x ^= x * 0x8d22f6e6u;
+    return x;
+}
+inline uint32_t owen_scramble(uint32_t x, uint32_t seed) {
+    return reverse_bits32(lk_permute(reverse_bits32(x), seed));
+}
+// Sobol 列の 1 次元目（= van der Corput 列、ビットの反転）と 2 次元目（生成行列はパスカルの三角形 mod 2）
+inline uint32_t sobol_dim0(uint32_t i) { return reverse_bits32(i); }
+inline uint32_t sobol_dim1(uint32_t i) {
+    uint32_t r = 0;
+    for (uint32_t v = 1u << 31; i; i >>= 1, v ^= v >> 1)
+        if (i & 1) r ^= v;
+    return r;
+}
+
+// ピクセル (x, y) の s 番目のサンプルのピクセル内の位置 (u1, u2) ∈ [0,1)²
+struct PixelSampler {
+    uint32_t seed = 0;
+    double rot1 = 0, rot2 = 0;   // R2 用のずらし
+    PixelSampler(int x, int y) {
+        uint64_t key = ((uint64_t)(uint32_t)y << 32) | (uint32_t)x;
+        uint64_t h = splitmix64(key ^ 0x5eed5a3b1e5ULL);   // 経路の乱数（RNG::for_pixel）とは別のハッシュ
+        seed = (uint32_t)h;
+        rot1 = (uint32_t)(h >> 32) * 0x1p-32;
+        rot2 = (uint32_t)splitmix64(h) * 0x1p-32;
+    }
+    void get(int s, double& u1, double& u2) const {
+        if constexpr (SAMPLER == 1) {
+            // R2: α = (1/g, 1/g²)、g は x³ = x + 1 の実数解（プラスチック数）
+            constexpr double g = 1.32471795724474602596;
+            constexpr double a1 = 1.0 / g, a2 = 1.0 / (g * g);
+            u1 = rot1 + a1 * (s + 1); u1 -= std::floor(u1);
+            u2 = rot2 + a2 * (s + 1); u2 -= std::floor(u2);
+        } else {
+            // サンプルの順番もピクセルごとにかき混ぜる（Burley 2020 の shuffled index）。
+            // 2 のべき乗の SPP なら、どの順番でも全部使えば同じ点の集合になる
+            uint32_t idx = owen_scramble((uint32_t)s, seed);
+            uint32_t a = owen_scramble(sobol_dim0(idx), lk_permute(seed, 0x9e3779b9u));
+            uint32_t b = owen_scramble(sobol_dim1(idx), lk_permute(seed, 0x7f4a7c15u));
+            u1 = a * 0x1p-32;
+            u2 = b * 0x1p-32;
+        }
+    }
+};
 
 Vec3 reflect(const Vec3& v, const Vec3& n) { return v - n * (2.0 * v.dot(n)); }
 
@@ -1872,13 +1944,17 @@ int main(int argc, char** argv) {
         for (int y = y0; y < y1; ++y) {
             for (int x = x0; x < x1; ++x) {
                 RNG rng = RNG::for_pixel(x, y);   // ピクセルごとに独立した乱数
+                const PixelSampler psamp(x, y);   // SAMPLER = 1/2 のときのピクセル内の位置（低差異列）
                 Vec3 col(0);
                 double lum_sq = 0;   // デノイズ用: 明るさの2乗の和（分散の推定）
                 int hits = 0;   // カメラから直接モデルに当たったサンプル数（背景との境界のアンチエイリアス用）
                 for (int s = 0; s < SPP; ++s) {
                     // サンプル位置はピクセルフィルタの形どおりにばらまく（Box なら従来どおりピクセル内で一様）
-                    double u = ((x + pixel_jitter(rng)) / W * 2.0 - 1.0) * half_w;
-                    double v = ((1.0 - (y + pixel_jitter(rng)) / H) * 2.0 - 1.0) * half_h;
+                    double j1, j2;
+                    if constexpr (SAMPLER == 0) { j1 = rng.next(); j2 = rng.next(); }   // 従来どおり（出力も完全一致）
+                    else psamp.get(s, j1, j2);
+                    double u = ((x + pixel_jitter(j1)) / W * 2.0 - 1.0) * half_w;
+                    double v = ((1.0 - (y + pixel_jitter(j2)) / H) * 2.0 - 1.0) * half_h;
                     Vec3 dir = (forward + right * u + up * v).normalize();
                     Ray cam_ray{cam_pos, dir};
                     if (lens_r > 0.0) {
