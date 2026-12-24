@@ -1,0 +1,4 @@
+SAMPLER=1: pixels=200, elementary-interval failures=4422
+mean u=0.5004 v=0.4995
+SAMPLER=2: pixels=200, elementary-interval failures=0
+mean u=0.5000 v=0.5000

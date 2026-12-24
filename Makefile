@@ -7,6 +7,7 @@
 #   make furnace      … 白い炉のテスト（GGX が失うエネルギー E(μ) と、補正後に 1 に戻るかを表示）
 #   make PIXEL_FILTER=3 … ピクセルフィルタ（0 = Box【既定】、1 = Tent、2 = Gaussian、3 = Blackman-Harris）
 #   make DENOISE=1 … 描画後に À-Trous デノイズをかける（既定 0 = かけない）
+#   make SAMPLER=2 … ピクセル内のサンプル位置を低差異列に（0 = 乱数【既定】、1 = R2 列、2 = Sobol + Owen スクランブル）
 #   make icon         … 低解像度のお試しアイコン（8spp 256x256、test-icon.png）
 #   make full         … 低解像度のお試し全体（8spp 200x300、test-full.png）
 #   make heatmap      … BVH 走査コストのヒートマップ（test-heatmap.png）
@@ -21,12 +22,13 @@ METAL_MS ?= 1
 DISPERSION ?= 0
 PIXEL_FILTER ?= 0
 DENOISE  ?= 0
+SAMPLER  ?= 0
 SPP      ?= 8
 TARGET   := raytracer
 
-# ILLUST や METAL_FRESNEL、PIXEL_FILTER、DENOISE などを変えたら作り直す（前回のビルド設定をファイルに残して比べる）
+# ILLUST や METAL_FRESNEL、PIXEL_FILTER、DENOISE、SAMPLER などを変えたら作り直す（前回のビルド設定をファイルに残して比べる）
 BUILD_CFG := .build-config
-DEFS      := -DMURASAME_ILLUST=$(ILLUST) -DMURASAME_METAL_FRESNEL=$(METAL_FRESNEL) -DMURASAME_METAL_MS=$(METAL_MS) -DMURASAME_DISPERSION=$(DISPERSION) -DMURASAME_PIXEL_FILTER=$(PIXEL_FILTER) -DMURASAME_DENOISE=$(DENOISE)
+DEFS      := -DMURASAME_ILLUST=$(ILLUST) -DMURASAME_METAL_FRESNEL=$(METAL_FRESNEL) -DMURASAME_METAL_MS=$(METAL_MS) -DMURASAME_DISPERSION=$(DISPERSION) -DMURASAME_PIXEL_FILTER=$(PIXEL_FILTER) -DMURASAME_DENOISE=$(DENOISE) -DMURASAME_SAMPLER=$(SAMPLER)
 CFG_NOW   := $(CXX) $(CXXFLAGS) $(DEFS)
 $(shell [ "$$(cat $(BUILD_CFG) 2>/dev/null)" = "$(CFG_NOW)" ] || echo "$(CFG_NOW)" > $(BUILD_CFG))
 
