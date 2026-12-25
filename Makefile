@@ -3,11 +3,11 @@
 #   make ILLUST=0     … 写実寄りモード（イラスト風の陰影・輪郭を使わない計算）でビルド
 #   make METAL_FRESNEL=0 … 金のフレネルを従来の Schlick 近似に（1 = 導体フレネル【既定】、2 = 実測の金の n,k）
 #   make METAL_MS=0   … 粗い金属のマルチスキャッタリング補正を切る（1 = 補正あり【既定】）
-#   make DISPERSION=1 … 宝石の分散（R/G/B の3波長で屈折率を変える。虹色のきらめき）を有効に（既定 0）
+#   make DISPERSION=0 … 宝石の分散（R/G/B の3波長で屈折率を変える。虹色のきらめき）を切る（既定 1 = 有効）
 #   make furnace      … 白い炉のテスト（GGX が失うエネルギー E(μ) と、補正後に 1 に戻るかを表示）
 #   make PIXEL_FILTER=3 … ピクセルフィルタ（0 = Box【既定】、1 = Tent、2 = Gaussian、3 = Blackman-Harris）
 #   make DENOISE=1 … 描画後に À-Trous デノイズをかける（既定 0 = かけない）
-#   make SAMPLER=2 … ピクセル内のサンプル位置を低差異列に（0 = 乱数【既定】、1 = R2 列、2 = Sobol + Owen スクランブル）
+#   make SAMPLER=0 … ピクセル内のサンプル位置を乱数に（0 = 乱数、1 = R2 列、2 = Sobol + Owen スクランブル【既定】）
 #   make icon         … 低解像度のお試しアイコン（8spp 256x256、test-icon.png）
 #   make full         … 低解像度のお試し全体（8spp 200x300、test-full.png）
 #   make heatmap      … BVH 走査コストのヒートマップ（test-heatmap.png）
@@ -19,10 +19,10 @@ CXXFLAGS ?= -O3 -march=native -fopenmp -std=c++17
 ILLUST   ?= 1
 METAL_FRESNEL ?= 1
 METAL_MS ?= 1
-DISPERSION ?= 0
+DISPERSION ?= 1
 PIXEL_FILTER ?= 0
 DENOISE  ?= 0
-SAMPLER  ?= 0
+SAMPLER  ?= 2
 SPP      ?= 8
 TARGET   := raytracer
 
