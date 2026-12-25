@@ -703,6 +703,20 @@ struct PixelSampler {
             u2 = b * 0x1p-32;
         }
     }
+    // レンズ上の位置（被写界深度、2次元）。SAMPLER = 2 のときだけ使う（2026-12-26）
+    //   「Padded Sobol」（PBRT v4 8.7.3 の PaddedSobolSampler と同じ考え方）:
+    //   ピクセル内の位置と同じ (0,2)-列を使うが、サンプルの順番のかき混ぜ（shuffle）とスクランブルの種を別にする。
+    //   順番を別にしないと、s 番目のピクセル位置と s 番目のレンズ位置が同じ形に並んでしまい
+    //   （例: ピクセルの左上を通るレイはいつもレンズの左上から）、4 次元の中で偏った「縞」になる。
+    //   順番だけ独立にかき混ぜれば、2 次元ずつはそれぞれ (0,m,2)-ネットのまま、2 組のあいだは乱数のように無相関になる。
+    void lens(int s, double& u1, double& u2) const {
+        const uint32_t ls = lk_permute(seed, 0x1e35a7bdu);   // レンズ用の種（ピクセル位置の種から作る）
+        uint32_t idx = owen_scramble((uint32_t)s, ls);
+        uint32_t a = owen_scramble(sobol_dim0(idx), lk_permute(ls, 0x9e3779b9u));
+        uint32_t b = owen_scramble(sobol_dim1(idx), lk_permute(ls, 0x7f4a7c15u));
+        u1 = a * 0x1p-32;
+        u2 = b * 0x1p-32;
+    }
 };
 
 Vec3 reflect(const Vec3& v, const Vec3& n) { return v - n * (2.0 * v.dot(n)); }
@@ -1962,8 +1976,15 @@ int main(int argc, char** argv) {
                         //   ピント面にある物はどのレンズ位置からでも同じ点に写る → くっきり、それ以外はぼける
                         //   （aperture = 0 のときは乱数を余分に使わないので、今までと同じ画像になる）
                         Vec3 focal_pt = cam_pos + (forward + right * u + up * v) * focus_dist;
+                        //   SAMPLER = 2 ならレンズ上の位置も Sobol + Owen（ボケの中のざらつきが減る）。0/1 は従来どおり乱数
                         double lx, ly;
-                        concentric_disk(rng.next(), rng.next(), lx, ly);
+                        if constexpr (SAMPLER == 2) {
+                            double l1, l2;
+                            psamp.lens(s, l1, l2);
+                            concentric_disk(l1, l2, lx, ly);
+                        } else {
+                            concentric_disk(rng.next(), rng.next(), lx, ly);   // 従来どおり（出力も完全一致）
+                        }
                         Vec3 o = cam_pos + (right * lx + up * ly) * lens_r;
                         cam_ray = {o, (focal_pt - o).normalize()};
                     }
