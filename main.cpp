@@ -641,7 +641,7 @@ double pixel_jitter(double u) {
 // 誤差が 1/√N より速く（Sobol + Owen なら滑らかな所で ~N^-1.5、段差で ~N^-0.75）減る。
 // 今日はピクセル内の位置（2次元）だけ。レンズ（被写界深度）と反射の方向は従来どおり乱数。
 #ifndef MURASAME_SAMPLER
-#define MURASAME_SAMPLER 0
+#define MURASAME_SAMPLER 2
 #endif
 constexpr int SAMPLER = MURASAME_SAMPLER;
 static_assert(SAMPLER >= 0 && SAMPLER <= 2, "MURASAME_SAMPLER は 0〜2");
@@ -788,12 +788,12 @@ constexpr double SATURATION   = 1.10;  // 彩度（1.0 で無補正）
 //   ※以前の 1.2 は、宝石のメッシュが裏返しだったせいで「カメラからの距離（約 6.5）」で吸収していた頃の値
 constexpr double GEM_ABSORB_DIST = 0.06;
 constexpr double CLEARCOAT_IOR   = 1.5;
-// 宝石の分散（虹色のきらめき）。make DISPERSION=1（-DMURASAME_DISPERSION=1）で有効【既定はオフ】
+// 宝石の分散（虹色のきらめき）。make DISPERSION=0（-DMURASAME_DISPERSION=0）で無効【既定はオン】
 //   光線ごとに R/G/B のどれか1色だけを運び（重み 3 倍）、その色の波長での屈折率で曲げる
 //   屈折率は Cauchy の式 n(λ) = A + B/λ²。B はアッベ数 V = (n_d − 1)/(n_F − n_C) から決める
 //   色ごとにばらばらな向きへ曲がるぶん色のノイズが増えるので、SPP を多めに
 #ifndef MURASAME_DISPERSION
-#define MURASAME_DISPERSION 0
+#define MURASAME_DISPERSION 1
 #endif
 constexpr bool   DISPERSION = MURASAME_DISPERSION != 0;
 #ifndef MURASAME_GEM_ABBE
@@ -1635,7 +1635,7 @@ int main(int argc, char** argv) {
     //       ./render 4 256 256 icon --heatmap --heatmap-scale=130  … 黄色の値を固定（変更前後を同じ目盛りで比べる）
     //       ./render 64 512 512 icon --camera cameras/example.txt … カメラ（構図）を key=value のファイルで上書き
     //       （カメラ設定に aperture = 0.02 / focus = 0 を書くと被写界深度。cameras/dof.txt）
-    //       ./render 64 512 512 icon --presplit      … 細長い三角形を箱ごと分けてから BVH を作る（=8 と同じ。--presplit=4 など）
+    //       ./render 64 512 512 icon --presplit=4    … 細長い三角形を箱ごと分けてから BVH を作る（既定 8。--presplit=0 でしない）
     // -o などのオプションを先に取り除き、残りを従来どおり位置で解釈する（既存の引数の意味は変えない）
     std::string out_path;   // 空なら従来どおり日時から名前を作る
     bool HEATMAP = false;   // --heatmap: 色の代わりに「1本目のレイで BVH を何ノード調べたか」を描く（デバッグ用）
@@ -1643,7 +1643,7 @@ int main(int argc, char** argv) {
     std::string camera_path;   // --camera ファイル名: カメラ設定（key=value）で構図を上書き
     double heat_scale = 0.0;   // --heatmap-scale=N: 黄色にする値を固定（0 = 上位 1% に自動で合わせる）
     bool BVH_STATS = false; // --bvh-stats: BVH を作ったあとに統計を表示（描画はいつもどおり行う）
-    double PRESPLIT = 0.0;  // --presplit[=しきい値]: 箱のムダがしきい値を超える細長い三角形を BVH 構築前に箱ごと分ける（0 = しない）
+    double PRESPLIT = 8.0;  // --presplit[=しきい値]: 箱のムダがしきい値を超える細長い三角形を BVH 構築前に箱ごと分ける【既定 8】（--presplit=0 でしない）
     std::vector<std::string> args;
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];
@@ -1665,8 +1665,8 @@ int main(int argc, char** argv) {
             PRESPLIT = 8.0;
         } else if (a.rfind("--presplit=", 0) == 0) {
             PRESPLIT = std::atof(a.c_str() + 11);
-            if (PRESPLIT < 1.0) {
-                std::cerr << "--presplit= のしきい値は 1 以上にしてください（例: --presplit=8）: " << a << std::endl;
+            if (PRESPLIT < 0.0 || (PRESPLIT > 0.0 && PRESPLIT < 1.0)) {
+                std::cerr << "--presplit= のしきい値は 0（しない）か 1 以上にしてください（例: --presplit=8）: " << a << std::endl;
                 return 1;
             }
         } else if (a.rfind("--heatmap-scale=", 0) == 0) {
