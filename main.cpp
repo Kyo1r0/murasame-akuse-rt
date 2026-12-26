@@ -1086,10 +1086,89 @@ bool visible(const BVH& bvh, const Vec3& p, const Vec3& dir) {
     return !bvh.occluded({p, dir});
 }
 
+// --path-stats 用: 1 サンプルの明るさを「1回目にどの層へ進んだか」と「光がどこから来たか」に分けて記録する
+//   lobe … カメラから最初に当たった面で選ばれた層（下の LOBE_*）
+//   src  … 足された光の出どころ（下の SRC_*）。合計は trace の戻り値と同じ
+enum { LOBE_TRANS = 0, LOBE_METAL, LOBE_COAT, LOBE_DIFFUSE, LOBE_NONE, LOBE_COUNT };
+enum { SRC_NEE = 0, SRC_SPEC_LIGHT, SRC_SPEC_SKY, SRC_DIFF_SKY, SRC_PAINT, SRC_COUNT };
+struct PathTally {
+    int lobe = LOBE_NONE;
+    int mat = -1;   // カメラから最初に当たった面のマテリアル（-1 = 背景）
+    Vec3 src[SRC_COUNT];
+};
+
+inline double luminance(const Vec3& c);   // 下で定義
+
+// --path-stats の集計（スレッドごとに足してから最後にまとめる）
+//   明るさ l = 1 サンプルの輝度（ホタル抑制のあと、露出の前）。
+//   E[l] の内訳 = 「画像の明るさにどれだけ効いているか」、E[l²] の内訳 = 「ノイズ（分散）にどれだけ効いているか」。
+//   分散 = E[l²] − E[l]² なので、まれでとても明るいサンプルは E[l] には少ししか効かなくても E[l²] を独り占めする
+struct PathStats {
+    struct Acc { double n = 0, sum = 0, sq = 0, bright = 0; };
+    std::vector<Acc> by_mat_lobe;   // [mat * LOBE_COUNT + lobe]
+    Acc by_src[SRC_COUNT];
+    double n_all = 0, sum_all = 0, sq_all = 0, clamped = 0;
+    int n_mats = 0;
+    explicit PathStats(int nm = 0) : by_mat_lobe((size_t)(nm + 1) * LOBE_COUNT), n_mats(nm) {}
+    static constexpr double BRIGHT = 4.0;   // 「とても明るい」の目安（露出前の輝度。白い紙 ≒ 0.6〜0.8）
+    void add(const PathTally& t, double scale) {
+        double l = 0;
+        double ls[SRC_COUNT];
+        for (int k = 0; k < SRC_COUNT; ++k) { ls[k] = luminance(t.src[k]) * scale; l += ls[k]; }
+        int m = t.mat < 0 || t.mat >= n_mats ? n_mats : t.mat;
+        Acc& a = by_mat_lobe[(size_t)m * LOBE_COUNT + t.lobe];
+        a.n += 1; a.sum += l; a.sq += l * l; a.bright += l > BRIGHT;
+        for (int k = 0; k < SRC_COUNT; ++k) {
+            by_src[k].n += ls[k] != 0.0;
+            by_src[k].sum += ls[k];
+            by_src[k].sq += ls[k] * l;   // E[l²] = Σ_k E[l_k · l] と分ける（内訳の合計がちょうど E[l²] になる）
+            by_src[k].bright += l > BRIGHT && ls[k] > 0.5 * l;
+        }
+        n_all += 1; sum_all += l; sq_all += l * l; clamped += scale < 1.0;
+    }
+    void merge(const PathStats& o) {
+        for (size_t i = 0; i < by_mat_lobe.size(); ++i) {
+            by_mat_lobe[i].n += o.by_mat_lobe[i].n; by_mat_lobe[i].sum += o.by_mat_lobe[i].sum;
+            by_mat_lobe[i].sq += o.by_mat_lobe[i].sq; by_mat_lobe[i].bright += o.by_mat_lobe[i].bright;
+        }
+        for (int k = 0; k < SRC_COUNT; ++k) {
+            by_src[k].n += o.by_src[k].n; by_src[k].sum += o.by_src[k].sum;
+            by_src[k].sq += o.by_src[k].sq; by_src[k].bright += o.by_src[k].bright;
+        }
+        n_all += o.n_all; sum_all += o.sum_all; sq_all += o.sq_all; clamped += o.clamped;
+    }
+    void print(const std::vector<std::string>& names) const {
+        if (n_all <= 0) { std::printf("Path stats: サンプルがありません\n"); return; }
+        static const char* LOBE_NAME[LOBE_COUNT] = {"透過", "金属", "塗膜", "拡散", "(なし)"};
+        static const char* SRC_NAME[SRC_COUNT] = {"直接光(影レイ)", "鏡面→ライトの山", "鏡面→空", "拡散→空", "描き足し/イラストの空"};
+        const double mean = sum_all / n_all, m2 = sq_all / n_all;
+        std::printf("Path stats: %.0f サンプル、E[l] = %.4f、E[l²] = %.4f、標準偏差 = %.3f（平均の %.1f 倍）、ホタル抑制 %.3f%%\n",
+                    n_all, mean, m2, std::sqrt(std::max(0.0, m2 - mean * mean)),
+                    mean > 0 ? std::sqrt(std::max(0.0, m2 - mean * mean)) / mean : 0.0, 100.0 * clamped / n_all);
+        std::printf("  最初の面 × 層            サンプル%%   明るさ%%   E[l²]%%   l>%.0f の割合\n", BRIGHT);
+        for (int m = 0; m <= n_mats; ++m)
+            for (int lb = 0; lb < LOBE_COUNT; ++lb) {
+                const Acc& a = by_mat_lobe[(size_t)m * LOBE_COUNT + lb];
+                if (a.n <= 0) continue;
+                std::string nm = m < n_mats && m < (int)names.size() ? names[m] : (m < n_mats ? "(default)" : "(背景)");
+                std::printf("  %-22s %-6s %7.2f   %7.2f   %7.2f   %8.3f%%\n", nm.c_str(), LOBE_NAME[lb],
+                            100.0 * a.n / n_all, 100.0 * a.sum / std::max(1e-12, sum_all),
+                            100.0 * a.sq / std::max(1e-12, sq_all), 100.0 * a.bright / a.n);
+            }
+        std::printf("  光の出どころ             明るさ%%   E[l²]%%   l>%.0f のうち主役%%\n", BRIGHT);
+        double nb = 0;
+        for (const auto& a : by_mat_lobe) nb += a.bright;
+        for (int k = 0; k < SRC_COUNT; ++k)
+            std::printf("  %-28s %7.2f   %7.2f   %7.2f\n", SRC_NAME[k], 100.0 * by_src[k].sum / std::max(1e-12, sum_all),
+                        100.0 * by_src[k].sq / std::max(1e-12, sq_all), nb > 0 ? 100.0 * by_src[k].bright / nb : 0.0);
+    }
+};
+
 // first_hit: カメラからの1本目の交差を呼び出し側ですでに求めてあるなら渡す（BVH を二重に走査しない）
 //            nullptr なら1本目もここで調べる
+// tally:     nullptr でなければ、明るさの内訳を記録する（--path-stats。乱数の使い方は変えないので画像は同じ）
 Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, int max_depth,
-           const HitRecord* first_hit = nullptr) {
+           const HitRecord* first_hit = nullptr, PathTally* tally = nullptr) {
     Vec3 throughput(1.0);
     Vec3 radiance(0.0);
     bool specular_path = true;   // カメラから直接 or 鏡面反射で来た光線か
@@ -1103,10 +1182,21 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
         if (!hit) {
             // 拡散反射のあとはライトを直接計算済みなので、空だけを足す（粒の原因だった二重カウントを防ぐ）
             radiance = radiance + throughput * sample_environment(r.d, specular_path);
+            if (tally) {
+                // 空の明るさを「ライトの山（キー/リム）」と「なだらかな空」に分けて記録する
+                Vec3 sky = throughput * sample_environment(r.d, false);
+                if (specular_path) {
+                    tally->src[SRC_SPEC_SKY] = tally->src[SRC_SPEC_SKY] + sky;
+                    tally->src[SRC_SPEC_LIGHT] = tally->src[SRC_SPEC_LIGHT] + throughput * sample_environment(r.d, true) - sky;
+                } else {
+                    tally->src[SRC_DIFF_SKY] = tally->src[SRC_DIFF_SKY] + sky;
+                }
+            }
             break;
         }
 
         const Material& mat = mats[rec.mat_id];
+        if (tally && depth == 0) tally->mat = rec.mat_id;
         Vec3 unit_d = r.d.normalize();
         bool front_face = unit_d.dot(rec.geo_normal) < 0;
         Vec3 n  = front_face ? rec.normal : -rec.normal;
@@ -1132,6 +1222,7 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
             double band = 1.0 - smoothstep(BAND_WIDTH - BAND_SOFT, BAND_WIDTH + BAND_SOFT, std::abs(across));
             band *= 1.0 - smoothstep(0.75, 1.0, std::abs(along));     // 帯の両端は細く消える
             radiance = radiance + throughput * Vec3(1.0) * (band * BAND_STRENGTH * mat.clearcoat);
+            if (tally) tally->src[SRC_PAINT] = tally->src[SRC_PAINT] + throughput * Vec3(1.0) * (band * BAND_STRENGTH * mat.clearcoat);
         }
         // 丸い面（ビーズ・鈴）：縁のはっきりした白い点を、カメラから最初に当たった面にだけ描く
         if (ILLUST && depth == 0 && rec.group == 0 && mat.transmission == 0.0 && (mat.clearcoat > 0.0 || mat.metallic > 0.0)) {
@@ -1143,6 +1234,7 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
                 double k = HL_STRENGTH * (mat.metallic > 0.0 ? 1.0 : mat.clearcoat);
                 Vec3 tint = mat.metallic > 0.0 ? (mat.color + Vec3(1.0)) * 0.5 : Vec3(1.0);
                 radiance = radiance + throughput * tint * (hl * k);
+                if (tally) tally->src[SRC_PAINT] = tally->src[SRC_PAINT] + throughput * tint * (hl * k);
             }
         }
 
@@ -1151,6 +1243,7 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
         //    正確な誘電体フレネル F(wo·m) の確率で反射、残りで屈折（スネル）する。
         //    重み = G2/G1(wo)（D と pdf は打ち消し合う）。roughness を上げるとすりガラスになる
         if (mat.transmission > 0.0 && rng.next() < mat.transmission) {
+            if (tally && depth == 0) tally->lobe = LOBE_TRANS;
             double ior = mat.ior;
             if (DISPERSION && mat.abbe > 0.0) {
                 // 初めて分散する物に当たったら、運ぶ色を1つ選ぶ（3色を均等に → 重み 3 で期待値は同じ）
@@ -1191,6 +1284,7 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
         }
         // 2. 金属反射（金のビーズ鎖など）：GGX マイクロファセット + VNDF サンプリング
         else if (mat.metallic > rng.next()) {
+            if (tally && depth == 0) tally->lobe = LOBE_METAL;
             double alpha = std::max(1e-3, mat.roughness * mat.roughness);   // 見た目の粗さ → GGX の α（よく使う2乗の対応）
             Vec3 t, b;
             onb(n, t, b);
@@ -1241,6 +1335,7 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
                 Vec3 m_l = sample_ggx_vndf(wo_l, alpha, u1, u2);
                 if (rng.next() < fresnel_dielectric(wo_l.dot(m_l), CLEARCOAT_IOR) * mat.clearcoat) {
                     coat = true;
+                    if (tally && depth == 0) tally->lobe = LOBE_COAT;
                     Vec3 wi_l = reflect(-wo_l, m_l);
                     if (wi_l.z <= 0.0) break;
                     Vec3 next_dir = (t * wi_l.x + b * wi_l.y + n * wi_l.z).normalize();
@@ -1252,6 +1347,7 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
                 }
             }
             if (!coat) {
+                if (tally && depth == 0) tally->lobe = LOBE_DIFFUSE;
                 // ライトを直接計算する（キー：イラスト風に明暗2段階、リム：やわらかく）
                 // 光の強さは、以前の「空のライト」と同じ明るさになるように換算している
                 double ndk = n.dot(KEY_DIR);
@@ -1268,9 +1364,14 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
                     double t = 0.5 * (n.y + 1.0);
                     Vec3 sky = (Vec3(0.96, 0.95, 0.98) * t + Vec3(0.70, 0.68, 0.74) * (1.0 - t)) * ENV_SKY;
                     radiance = radiance + throughput * mat.color * (direct + sky);
+                    if (tally) {
+                        tally->src[SRC_NEE] = tally->src[SRC_NEE] + throughput * mat.color * direct;
+                        tally->src[SRC_PAINT] = tally->src[SRC_PAINT] + throughput * mat.color * sky;
+                    }
                     break;
                 }
                 radiance = radiance + throughput * mat.color * direct;
+                if (tally) tally->src[SRC_NEE] = tally->src[SRC_NEE] + throughput * mat.color * direct;
 
                 Vec3 next_dir = (n + rng.in_unit_sphere().normalize()).normalize();
                 if (next_dir.dot(gn) <= 0) next_dir = gn;
@@ -1645,6 +1746,7 @@ int main(int argc, char** argv) {
     //       ./render 4 512 512 icon --heatmap     … BVH 走査コストのヒートマップ（日時-murasame-icon-heatmap.png）
     //       ./render 4 512 512 icon --heatmap=tris   … 三角形の判定数で色付け（=shadow で影レイ込みのノード数）
     //       ./render 8 256 256 icon --bvh-stats      … BVH の質（SAH コスト・葉の大きさ・三角形の箱のムダ）を表示
+    //       ./render 16 256 256 icon --path-stats    … 明るさとノイズの内訳（どの層・どの光から来たか）を表示（写実モードの白い粒の調査）
     //       ./render 4 256 256 icon --heatmap=bloat  … 当たった三角形の「箱のムダ」を色にする
     //       ./render 4 256 256 icon --heatmap --heatmap-scale=130  … 黄色の値を固定（変更前後を同じ目盛りで比べる）
     //       ./render 64 512 512 icon --camera cameras/example.txt … カメラ（構図）を key=value のファイルで上書き
@@ -1656,6 +1758,7 @@ int main(int argc, char** argv) {
     HeatMetric heat_metric = HeatMetric::Nodes;   // --heatmap=tris / --heatmap=shadow で数えるものを変える
     std::string camera_path;   // --camera ファイル名: カメラ設定（key=value）で構図を上書き
     double heat_scale = 0.0;   // --heatmap-scale=N: 黄色にする値を固定（0 = 上位 1% に自動で合わせる）
+    bool PATH_STATS = false; // --path-stats: 1 サンプルの明るさの内訳（どの層・どの光から来たか）を表示（画像は同じ）
     bool BVH_STATS = false; // --bvh-stats: BVH を作ったあとに統計を表示（描画はいつもどおり行う）
     double PRESPLIT = 0.0;  // --presplit[=しきい値]: 箱のムダがしきい値を超える細長い三角形を BVH 構築前に箱ごと分ける（0 = しない）
     std::vector<std::string> args;
@@ -1687,6 +1790,8 @@ int main(int argc, char** argv) {
             heat_scale = std::atof(a.c_str() + 16);
         } else if (a == "--bvh-stats") {
             BVH_STATS = true;
+        } else if (a == "--path-stats") {
+            PATH_STATS = true;
         } else if (a.rfind("--heatmap=", 0) == 0) {
             HEATMAP = true;
             if (!parse_heat_metric(a.substr(10), heat_metric)) {
@@ -1951,8 +2056,11 @@ int main(int argc, char** argv) {
     const int tiles_x = (W + TILE - 1) / TILE, tiles_y = (H + TILE - 1) / TILE;
     const int n_tiles = tiles_x * tiles_y;
     Progress progress(n_tiles, "タイル");
+    std::vector<PathStats> path_stats;   // --path-stats: スレッドごとの集計
+    if (PATH_STATS) path_stats.assign(omp_get_max_threads(), PathStats((int)mats.size()));
     #pragma omp parallel for schedule(dynamic, 1)
     for (int ti = 0; ti < n_tiles; ++ti) {
+        PathStats* pstat = PATH_STATS ? &path_stats[omp_get_thread_num()] : nullptr;
         const int x0 = (ti % tiles_x) * TILE, y0 = (ti / tiles_x) * TILE;
         const int x1 = std::min(W, x0 + TILE), y1 = std::min(H, y0 + TILE);
         for (int y = y0; y < y1; ++y) {
@@ -1989,19 +2097,22 @@ int main(int argc, char** argv) {
                         cam_ray = {o, (focal_pt - o).normalize()};
                     }
                     Vec3 c;
+                    PathTally tally;
+                    PathTally* tp = pstat ? &tally : nullptr;
                     if (ICON) {
                         // 1本目の交差をここで1回だけ求め、当たったらそのまま trace に渡す
                         // （以前は「当たったか」を調べたあと trace の中でもう一度同じレイを走査していた）
                         HitRecord probe;
                         if (!bvh.hit(cam_ray, probe)) continue;  // 背景は後で単色で塗る
                         ++hits;
-                        c = trace(cam_ray, bvh, mats, rng, 10, &probe);
+                        c = trace(cam_ray, bvh, mats, rng, 10, &probe, tp);
                     } else {
-                        c = trace(cam_ray, bvh, mats, rng, 10);
+                        c = trace(cam_ray, bvh, mats, rng, 10, nullptr, tp);
                     }
                     // ホタル（極端に明るい点）を抑える
                     double m = std::max({c.x, c.y, c.z});
                     if (m > 20.0) c = c * (20.0 / m);
+                    if (pstat) pstat->add(tally, m > 20.0 ? 20.0 / m : 1.0);
                     col = col + c;
                     if (DENOISE) { double l = luminance(c) * EXPOSURE; lum_sq += l * l; }
                 }
@@ -2055,6 +2166,13 @@ int main(int argc, char** argv) {
         std::printf("Denoise: À-Trous %d 回 (%.2f s)\n", DN_ITER, omp_get_wtime() - t_dn);
     }
     double t_traced = omp_get_wtime();
+    if (PATH_STATS) {
+        PathStats total((int)mats.size());
+        for (const auto& ps : path_stats) total.merge(ps);
+        std::vector<std::string> names;
+        for (const auto& m : obj_mats) names.push_back(m.name);
+        total.print(names);
+    }
 
     // ---- 輪郭線（イラスト風）：オブジェクトが変わる所と、奥行きが大きく飛ぶ所に、手前側に線を引く ----
     if (OUTLINE) {
