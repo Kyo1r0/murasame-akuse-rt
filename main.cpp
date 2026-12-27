@@ -802,6 +802,17 @@ constexpr double SATURATION   = 1.10;  // 彩度（1.0 で無補正）
 //   ※以前の 1.2 は、宝石のメッシュが裏返しだったせいで「カメラからの距離（約 6.5）」で吸収していた頃の値
 constexpr double GEM_ABSORB_DIST = 0.06;
 constexpr double CLEARCOAT_IOR   = 1.5;
+// 塗膜（クリアコート）の層を選ぶ確率の下限 q_min（写実モードだけ。make ILLUST=0 COAT_QMIN=0.75 など）
+//   塗膜が光を返す割合 P = F(wo·m) × clearcoat は正面で 4% ほどしかないが、塗膜で反射した光は
+//   キーライトの山に当たると下の色の何十倍も明るい（12-27 の --path-stats: サンプルの 3% が E[l²] の 95%）。
+//   そこで塗膜を q = clamp(P, q_min, 0.9) の確率で選び、重みを P/q（塗膜）・(1−P)/(1−q)（下の色）で割り戻す。
+//   期待値は変わらず（重点サンプリング）、まれで明るいサンプルが「よく来て暗め」になるので分散が減る。
+//   0.5【既定】は 12-28 に 0.1 / 0.25 / 0.5 / 0.75 を比べて決めた（0.75 はこの構図では少し良いが、下の色の重みが 4 倍になるので控えめに）。
+//   0 で従来どおり q = P（重み 1、出力は 2026-12-27 の main とピクセル単位で完全一致）
+#ifndef MURASAME_COAT_QMIN
+#define MURASAME_COAT_QMIN 0.5
+#endif
+constexpr double COAT_QMIN = MURASAME_COAT_QMIN;
 // 宝石の分散（虹色のきらめき）。make DISPERSION=1（-DMURASAME_DISPERSION=1）で有効【既定はオフ】
 //   光線ごとに R/G/B のどれか1色だけを運び（重み 3 倍）、その色の波長での屈折率で曲げる
 //   屈折率は Cauchy の式 n(λ) = A + B/λ²。B はアッベ数 V = (n_d − 1)/(n_F − n_C) から決める
@@ -1333,7 +1344,10 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
                 wo_l = wo_l.normalize();
                 double u1 = rng.next(), u2 = rng.next();
                 Vec3 m_l = sample_ggx_vndf(wo_l, alpha, u1, u2);
-                if (rng.next() < fresnel_dielectric(wo_l.dot(m_l), CLEARCOAT_IOR) * mat.clearcoat) {
+                // P = 塗膜が光を返す割合、q = 塗膜を選ぶ確率（COAT_QMIN = 0 なら q = P で重み 1）
+                double P = fresnel_dielectric(wo_l.dot(m_l), CLEARCOAT_IOR) * mat.clearcoat;
+                double q = COAT_QMIN > 0.0 ? std::clamp(P, COAT_QMIN, 0.9) : P;
+                if (rng.next() < q) {
                     coat = true;
                     if (tally && depth == 0) tally->lobe = LOBE_COAT;
                     Vec3 wi_l = reflect(-wo_l, m_l);
@@ -1342,8 +1356,11 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
                     if (next_dir.dot(gn) <= 0) break;
                     double lo = smith_lambda(wo_l, alpha), li = smith_lambda(wi_l, alpha);
                     throughput = throughput * ((1.0 + lo) / (1.0 + lo + li));
+                    if (COAT_QMIN > 0.0) throughput = throughput * (P / q);
                     r = {rec.pos + gn * 1e-4, next_dir};
                     specular_path = true;
+                } else if (COAT_QMIN > 0.0) {
+                    throughput = throughput * ((1.0 - P) / (1.0 - q));   // 下の色の層を選んだ分の割り戻し
                 }
             }
             if (!coat) {
