@@ -1007,6 +1007,30 @@ Vec3 sample_environment(const Vec3& dir, bool with_lights = true) {
     return sky * ENV_SKY + Vec3(1.0, 0.96, 0.90) * key + Vec3(0.85, 0.90, 1.0) * rim;
 }
 
+// ===== 塗膜の反射でキー/リムの山を直接狙う（NEE + MIS、写実モードだけ） =====
+//   キー/リムは「点」ではなく pow(cos, 24)・pow(cos, 8) のなめらかな山なので、山の形どおりに方向を引ける：
+//     pdf_L(ω) = (e + 1)/(2π) · cos^e(ω, 軸)   →   L(ω)/pdf_L(ω) = 強さ × 2π/(e + 1)（いつも同じ数）
+//   塗膜に当たるたびに、(1) 山から方向を1本引いて塗膜の BRDF を掛けて影レイで足す（光源サンプリング）、
+//   (2) これまでどおり塗膜の VNDF で反射させて空に抜けたら山を足す（BSDF サンプリング）、の両方をして、
+//   それぞれをバランス・ヒューリスティック w = p/(p_L + p_B) で重み付けする（MIS, Veach 1997 第9章）。
+//   重みの和はどの方向でも 1 なので期待値は変わらず、「キーの山が小さくて BSDF ではめったに当たらない」所は
+//   光源側が、「塗膜がつるつるで山より鋭い」所は BSDF 側が受け持つ。参考: PBRT v4 13.4「Direct Lighting」
+//   make ILLUST=0 COAT_NEE=1 で有効。【既定は 0 = 従来どおり】（乱数の使い方も変えないので、出力は 2026-12-28 の main と完全一致）
+//   既定をオフにした理由（2026-12-29 の計測）: 今の蝶の塗膜は roughness 0.12〜0.15（α ≒ 0.02）で、キーの山
+//   （幅 ≒ 1/√24 rad）よりずっと鋭い → MIS の重みはほぼ BSDF 側に行き、影レイ 2 本ぶん（描画 +60%）のわりに
+//   RMSE は 2〜5% しか減らない。塗膜を粗く（roughness 0.5）すると同じ SPP で RMSE が約 4 割減り、時間あたりでも得になる
+#ifndef MURASAME_COAT_NEE
+#define MURASAME_COAT_NEE 0
+#endif
+constexpr bool COAT_NEE = MURASAME_COAT_NEE != 0;
+struct LobeLight { Vec3 axis; double e; Vec3 radiance; };   // 山の軸・鋭さ（cos の指数）・色 × 強さ
+inline LobeLight key_light() { return {KEY_DIR, 24.0, Vec3(1.0, 0.96, 0.90) * ENV_KEY}; }
+inline LobeLight rim_light() { return {RIM_DIR, 8.0, Vec3(0.85, 0.90, 1.0) * ENV_RIM}; }
+inline double lobe_pdf(const LobeLight& L, const Vec3& d) {
+    double c = d.dot(L.axis);
+    return c > 0.0 ? (L.e + 1.0) / (2.0 * PI) * std::pow(c, L.e) : 0.0;
+}
+
 // モンテカルロ・パストレーシング本体
 double smoothstep(double e0, double e1, double x) {
     double t = std::clamp((x - e0) / (e1 - e0), 0.0, 1.0);
@@ -1047,6 +1071,42 @@ Vec3 sample_ggx_vndf(const Vec3& wo, double alpha, double u1, double u2) {
     p2 = (1.0 - s) * std::sqrt(std::max(0.0, 1.0 - p1 * p1)) + s * p2;   // 見えている側に寄せる
     Vec3 nh = t1 * p1 + t2 * p2 + vh * std::sqrt(std::max(0.0, 1.0 - p1 * p1 - p2 * p2));
     return Vec3(alpha * nh.x, alpha * nh.y, std::max(1e-6, nh.z)).normalize();   // 元の粗さに戻す
+}
+
+// GGX の法線分布 D(m)（等方、cos_m = m と法線の余弦）
+inline double ggx_D(double cos_m, double alpha) {
+    if (cos_m <= 0.0) return 0.0;
+    double a2 = alpha * alpha;
+    double d = cos_m * cos_m * (a2 - 1.0) + 1.0;
+    return a2 / (PI * d * d);
+}
+
+// 山（LobeLight）の軸のまわりに、pdf ∝ cos^e で方向を1つ引く（Phong の山のサンプリング）
+inline Vec3 sample_lobe(const LobeLight& L, double u1, double u2) {
+    double c = std::pow(u1, 1.0 / (L.e + 1.0));
+    double s = std::sqrt(std::max(0.0, 1.0 - c * c)), phi = 2.0 * PI * u2;
+    Vec3 t, b;
+    onb(L.axis, t, b);
+    return (t * (s * std::cos(phi)) + b * (s * std::sin(phi)) + L.axis * c).normalize();
+}
+
+// 塗膜の層を「方向 wo から見て wi へ返す」量（局所座標、z が法線）
+//   fcos = f(wo, wi)·cos θi = P(h) · D(h) · G2(wo, wi) / (4 cos θo)   （P = F(wo·h) × clearcoat）
+//   pdf  = trace の塗膜の枝がこの wi を引く確率密度 = q(h) · G1(wo) · D(h) / (4 cos θo)
+//          （塗膜を q の確率で選ぶ × VNDF の pdf × 反射のヤコビアン 1/(4 wo·h)）
+struct CoatEval { double fcos = 0.0, pdf = 0.0; };
+inline double coat_q(double P) { return COAT_QMIN > 0.0 ? std::clamp(P, COAT_QMIN, 0.9) : P; }
+inline CoatEval coat_eval(const Vec3& wo, const Vec3& wi, double alpha, double clearcoat) {
+    CoatEval ce;
+    if (wo.z <= 0.0 || wi.z <= 0.0) return ce;
+    Vec3 h = (wo + wi).normalize();
+    double D = ggx_D(h.z, alpha);
+    if (D <= 0.0) return ce;
+    double lo = smith_lambda(wo, alpha), li = smith_lambda(wi, alpha);
+    double P = fresnel_dielectric(wo.dot(h), CLEARCOAT_IOR) * clearcoat;
+    ce.fcos = P * D / (4.0 * wo.z * (1.0 + lo + li));
+    ce.pdf  = coat_q(P) * D / (4.0 * wo.z * (1.0 + lo));
+    return ce;
 }
 
 // ===== 粗い金属のマルチスキャッタリング補正（Kulla & Conty 2017 / Turquin 2019） =====
@@ -1101,7 +1161,7 @@ bool visible(const BVH& bvh, const Vec3& p, const Vec3& dir) {
 //   lobe … カメラから最初に当たった面で選ばれた層（下の LOBE_*）
 //   src  … 足された光の出どころ（下の SRC_*）。合計は trace の戻り値と同じ
 enum { LOBE_TRANS = 0, LOBE_METAL, LOBE_COAT, LOBE_DIFFUSE, LOBE_NONE, LOBE_COUNT };
-enum { SRC_NEE = 0, SRC_SPEC_LIGHT, SRC_SPEC_SKY, SRC_DIFF_SKY, SRC_PAINT, SRC_COUNT };
+enum { SRC_NEE = 0, SRC_COAT_NEE, SRC_SPEC_LIGHT, SRC_SPEC_SKY, SRC_DIFF_SKY, SRC_PAINT, SRC_COUNT };
 struct PathTally {
     int lobe = LOBE_NONE;
     int mat = -1;   // カメラから最初に当たった面のマテリアル（-1 = 背景）
@@ -1151,7 +1211,7 @@ struct PathStats {
     void print(const std::vector<std::string>& names) const {
         if (n_all <= 0) { std::printf("Path stats: サンプルがありません\n"); return; }
         static const char* LOBE_NAME[LOBE_COUNT] = {"透過", "金属", "塗膜", "拡散", "(なし)"};
-        static const char* SRC_NAME[SRC_COUNT] = {"直接光(影レイ)", "鏡面→ライトの山", "鏡面→空", "拡散→空", "描き足し/イラストの空"};
+        static const char* SRC_NAME[SRC_COUNT] = {"直接光(影レイ)", "塗膜→ライトの山(NEE)", "鏡面→ライトの山", "鏡面→空", "拡散→空", "描き足し/イラストの空"};
         const double mean = sum_all / n_all, m2 = sq_all / n_all;
         std::printf("Path stats: %.0f サンプル、E[l] = %.4f、E[l²] = %.4f、標準偏差 = %.3f（平均の %.1f 倍）、ホタル抑制 %.3f%%\n",
                     n_all, mean, m2, std::sqrt(std::max(0.0, m2 - mean * mean)),
@@ -1184,12 +1244,31 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
     Vec3 radiance(0.0);
     bool specular_path = true;   // カメラから直接 or 鏡面反射で来た光線か
     int wl = -1;                 // 分散: この光線が運んでいる色（-1 = まだ全色、0/1/2 = R/G/B だけ）
+    double coat_pdf = 0.0;       // COAT_NEE: 直前に塗膜で反射したなら、その方向を BSDF で引いた確率密度（0 = 違う）
 
     for (int depth = 0; depth < max_depth; ++depth) {
         HitRecord rec;
         bool hit;
         if (depth == 0 && first_hit) { rec = *first_hit; hit = true; }
         else hit = bvh.hit(r, rec);
+        if (!hit && COAT_NEE && coat_pdf > 0.0) {
+            // 塗膜で反射して空に抜けた：なだらかな空はそのまま、ライトの山は MIS の重み p_B/(p_B + p_L) を掛けて足す
+            //   （残りの p_L/(p_B + p_L) のぶんは、塗膜に当たったときの光源サンプリングで足してある）
+            Vec3 d = r.d.normalize();
+            Vec3 sky = throughput * sample_environment(d, false);
+            Vec3 lights(0.0);
+            for (const LobeLight& L : {key_light(), rim_light()}) {
+                double pl = lobe_pdf(L, d);
+                if (pl > 0.0) lights = lights + L.radiance * (std::pow(d.dot(L.axis), L.e) * coat_pdf / (coat_pdf + pl));
+            }
+            radiance = radiance + sky + throughput * lights;
+            if (tally) {
+                tally->src[SRC_SPEC_SKY] = tally->src[SRC_SPEC_SKY] + sky;
+                tally->src[SRC_SPEC_LIGHT] = tally->src[SRC_SPEC_LIGHT] + throughput * lights;
+            }
+            break;
+        }
+        coat_pdf = 0.0;
         if (!hit) {
             // 拡散反射のあとはライトを直接計算済みなので、空だけを足す（粒の原因だった二重カウントを防ぐ）
             radiance = radiance + throughput * sample_environment(r.d, specular_path);
@@ -1342,11 +1421,27 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
                 Vec3 wo_l((-unit_d).dot(t), (-unit_d).dot(b), (-unit_d).dot(n));
                 if (wo_l.z <= 0.0) wo_l.z = 1e-4;
                 wo_l = wo_l.normalize();
+                if (COAT_NEE) {
+                    // 光源サンプリング：キー/リムの山から方向を1本ずつ引き、塗膜の BRDF を掛けて影レイで足す
+                    //   寄与 = throughput · f·cos · (L/pdf_L) · w_L、w_L = pdf_L / (pdf_L + pdf_B)
+                    for (const LobeLight& L : {key_light(), rim_light()}) {
+                        double v1 = rng.next(), v2 = rng.next();
+                        Vec3 wi = sample_lobe(L, v1, v2);
+                        if (wi.dot(gn) <= 0.0) continue;
+                        CoatEval ce = coat_eval(wo_l, Vec3(wi.dot(t), wi.dot(b), wi.dot(n)), alpha, mat.clearcoat);
+                        if (ce.fcos <= 0.0) continue;
+                        double pl = lobe_pdf(L, wi);
+                        if (pl <= 0.0 || !visible(bvh, p_off, wi)) continue;
+                        Vec3 c = throughput * L.radiance * (2.0 * PI / (L.e + 1.0) * ce.fcos * pl / (pl + ce.pdf));
+                        radiance = radiance + c;
+                        if (tally) tally->src[SRC_COAT_NEE] = tally->src[SRC_COAT_NEE] + c;
+                    }
+                }
                 double u1 = rng.next(), u2 = rng.next();
                 Vec3 m_l = sample_ggx_vndf(wo_l, alpha, u1, u2);
                 // P = 塗膜が光を返す割合、q = 塗膜を選ぶ確率（COAT_QMIN = 0 なら q = P で重み 1）
                 double P = fresnel_dielectric(wo_l.dot(m_l), CLEARCOAT_IOR) * mat.clearcoat;
-                double q = COAT_QMIN > 0.0 ? std::clamp(P, COAT_QMIN, 0.9) : P;
+                double q = coat_q(P);
                 if (rng.next() < q) {
                     coat = true;
                     if (tally && depth == 0) tally->lobe = LOBE_COAT;
@@ -1357,6 +1452,8 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
                     double lo = smith_lambda(wo_l, alpha), li = smith_lambda(wi_l, alpha);
                     throughput = throughput * ((1.0 + lo) / (1.0 + lo + li));
                     if (COAT_QMIN > 0.0) throughput = throughput * (P / q);
+                    // MIS 用に、この方向を BSDF で引いた確率密度を覚えておく（coat_eval の pdf と同じ式。h = m）
+                    if (COAT_NEE) coat_pdf = q * ggx_D(m_l.z, alpha) / (4.0 * wo_l.z * (1.0 + lo));
                     r = {rec.pos + gn * 1e-4, next_dir};
                     specular_path = true;
                 } else if (COAT_QMIN > 0.0) {
