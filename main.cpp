@@ -813,6 +813,17 @@ constexpr double CLEARCOAT_IOR   = 1.5;
 #define MURASAME_COAT_QMIN 0.5
 #endif
 constexpr double COAT_QMIN = MURASAME_COAT_QMIN;
+// 塗膜の層の「二択」をやめて両方を追う（splitting、写実モードだけ。make ILLUST=0 COAT_SPLIT=1）【既定は 0 = 従来どおり】
+//   COAT_QMIN で白い粒は減ったが、残りの分散の主役は「塗膜か下の色か」を q = 0.5 で選ぶ1回の当たり外れ
+//   （2026-12-29 の日誌）。カメラから最初に当たった面（depth 0）だけ、塗膜で反射した光線を別の道として
+//   最後まで追い（重み P·G2/G1）、下の色の層も重み (1 − P) で続ける。どちらかを選ぶ乱数が要らないので、
+//   その1次元の分散がまるごと消える（PBRT v4 14.3 の LayeredBxDF が層を「両方評価」するのと同じ考え方。
+//   経路を枝分かれさせるのは Arvo & Kirk 1990 の splitting）。2段目より先では分けない（枝が倍々に増えるので）。
+//   0 のときは乱数の使い方も変えないので、出力は 2026-12-29 の main とピクセル単位で完全一致
+#ifndef MURASAME_COAT_SPLIT
+#define MURASAME_COAT_SPLIT 0
+#endif
+constexpr bool COAT_SPLIT = MURASAME_COAT_SPLIT != 0;
 // 宝石の分散（虹色のきらめき）。make DISPERSION=1（-DMURASAME_DISPERSION=1）で有効【既定はオフ】
 //   光線ごとに R/G/B のどれか1色だけを運び（重み 3 倍）、その色の波長での屈折率で曲げる
 //   屈折率は Cauchy の式 n(λ) = A + B/λ²。B はアッベ数 V = (n_d − 1)/(n_F − n_C) から決める
@@ -1096,7 +1107,8 @@ inline Vec3 sample_lobe(const LobeLight& L, double u1, double u2) {
 //          （塗膜を q の確率で選ぶ × VNDF の pdf × 反射のヤコビアン 1/(4 wo·h)）
 struct CoatEval { double fcos = 0.0, pdf = 0.0; };
 inline double coat_q(double P) { return COAT_QMIN > 0.0 ? std::clamp(P, COAT_QMIN, 0.9) : P; }
-inline CoatEval coat_eval(const Vec3& wo, const Vec3& wi, double alpha, double clearcoat) {
+//   split = true … 塗膜を「選ぶ」のではなく必ず追う（COAT_SPLIT）ので q = 1
+inline CoatEval coat_eval(const Vec3& wo, const Vec3& wi, double alpha, double clearcoat, bool split = false) {
     CoatEval ce;
     if (wo.z <= 0.0 || wi.z <= 0.0) return ce;
     Vec3 h = (wo + wi).normalize();
@@ -1105,7 +1117,7 @@ inline CoatEval coat_eval(const Vec3& wo, const Vec3& wi, double alpha, double c
     double lo = smith_lambda(wo, alpha), li = smith_lambda(wi, alpha);
     double P = fresnel_dielectric(wo.dot(h), CLEARCOAT_IOR) * clearcoat;
     ce.fcos = P * D / (4.0 * wo.z * (1.0 + lo + li));
-    ce.pdf  = coat_q(P) * D / (4.0 * wo.z * (1.0 + lo));
+    ce.pdf  = (split ? 1.0 : coat_q(P)) * D / (4.0 * wo.z * (1.0 + lo));
     return ce;
 }
 
@@ -1239,12 +1251,13 @@ struct PathStats {
 //            nullptr なら1本目もここで調べる
 // tally:     nullptr でなければ、明るさの内訳を記録する（--path-stats。乱数の使い方は変えないので画像は同じ）
 Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, int max_depth,
-           const HitRecord* first_hit = nullptr, PathTally* tally = nullptr) {
+           const HitRecord* first_hit = nullptr, PathTally* tally = nullptr,
+           bool allow_split = true, double init_coat_pdf = 0.0) {
     Vec3 throughput(1.0);
     Vec3 radiance(0.0);
     bool specular_path = true;   // カメラから直接 or 鏡面反射で来た光線か
     int wl = -1;                 // 分散: この光線が運んでいる色（-1 = まだ全色、0/1/2 = R/G/B だけ）
-    double coat_pdf = 0.0;       // COAT_NEE: 直前に塗膜で反射したなら、その方向を BSDF で引いた確率密度（0 = 違う）
+    double coat_pdf = init_coat_pdf;   // COAT_NEE: 直前に塗膜で反射したなら、その方向を BSDF で引いた確率密度（0 = 違う）
 
     for (int depth = 0; depth < max_depth; ++depth) {
         HitRecord rec;
@@ -1414,6 +1427,8 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
             //   イラスト風ではツヤは直接描いたハイライトで表すので、確率的な映り込みはしない
             //   参考: PBRT v4 14.3「Layered BxDFs」（ここでは層の間の往復は省いた簡易版）
             bool coat = false;
+            // COAT_SPLIT: カメラから最初に当たった面だけ、塗膜と下の色の両方を追う
+            const bool split = COAT_SPLIT && !ILLUST && allow_split && depth == 0 && mat.clearcoat > 0.0;
             if (!ILLUST && mat.clearcoat > 0.0) {
                 double alpha = std::max(1e-3, mat.roughness * mat.roughness);
                 Vec3 t, b;
@@ -1428,7 +1443,7 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
                         double v1 = rng.next(), v2 = rng.next();
                         Vec3 wi = sample_lobe(L, v1, v2);
                         if (wi.dot(gn) <= 0.0) continue;
-                        CoatEval ce = coat_eval(wo_l, Vec3(wi.dot(t), wi.dot(b), wi.dot(n)), alpha, mat.clearcoat);
+                        CoatEval ce = coat_eval(wo_l, Vec3(wi.dot(t), wi.dot(b), wi.dot(n)), alpha, mat.clearcoat, split);
                         if (ce.fcos <= 0.0) continue;
                         double pl = lobe_pdf(L, wi);
                         if (pl <= 0.0 || !visible(bvh, p_off, wi)) continue;
@@ -1441,8 +1456,26 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
                 Vec3 m_l = sample_ggx_vndf(wo_l, alpha, u1, u2);
                 // P = 塗膜が光を返す割合、q = 塗膜を選ぶ確率（COAT_QMIN = 0 なら q = P で重み 1）
                 double P = fresnel_dielectric(wo_l.dot(m_l), CLEARCOAT_IOR) * mat.clearcoat;
-                double q = coat_q(P);
-                if (rng.next() < q) {
+                if (split) {
+                    // 塗膜の枝：反射した光線を別の道として最後まで追う（重み P·G2/G1、選ぶ確率 1 なので割り戻し不要）
+                    Vec3 wi_l = reflect(-wo_l, m_l);
+                    if (wi_l.z > 0.0) {
+                        Vec3 next_dir = (t * wi_l.x + b * wi_l.y + n * wi_l.z).normalize();
+                        if (next_dir.dot(gn) > 0) {
+                            double lo = smith_lambda(wo_l, alpha), li = smith_lambda(wi_l, alpha);
+                            Vec3 w = throughput * (P * (1.0 + lo) / (1.0 + lo + li));
+                            double cpdf = COAT_NEE ? ggx_D(m_l.z, alpha) / (4.0 * wo_l.z * (1.0 + lo)) : 0.0;
+                            PathTally sub;
+                            Vec3 c = trace(Ray{rec.pos + gn * 1e-4, next_dir}, bvh, mats, rng, max_depth - depth - 1,
+                                           nullptr, tally ? &sub : nullptr, false, cpdf);
+                            radiance = radiance + w * c;
+                            if (tally)
+                                for (int k = 0; k < SRC_COUNT; ++k) tally->src[k] = tally->src[k] + w * sub.src[k];
+                        }
+                    }
+                    // 下の色の枝：重み (1 − P) でこのまま続ける（下の !coat の所）
+                    throughput = throughput * (1.0 - P);
+                } else if (double q = coat_q(P); rng.next() < q) {
                     coat = true;
                     if (tally && depth == 0) tally->lobe = LOBE_COAT;
                     Vec3 wi_l = reflect(-wo_l, m_l);
