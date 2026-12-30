@@ -9,6 +9,8 @@
 #   make DENOISE=1 … 描画後に À-Trous デノイズをかける（既定 0 = かけない）
 #   make ILLUST=0 COAT_QMIN=0 … 写実モードで塗膜の層を選ぶ確率の下限（既定 0.5 で分散が約 1/8 に。0 = 従来の q = F）
 #   make ILLUST=0 COAT_NEE=1 … 写実モードの塗膜でキー/リムの山を直接狙う NEE + MIS（既定 0。塗膜が粗いときに効く）
+#   make ILLUST=0 COAT_NEE=1 COAT_MIS_BETA=2 … NEE の MIS をパワー・ヒューリスティックに（1 = バランス【既定】。COAT_SPLIT=1 と組むと少し良い）
+#   make ILLUST=0 COAT_NEE=1 COAT_NEE_RATIO=0.5 … 塗膜の山がライトの山より鋭い（2α√e < 0.5）ライトは NEE しない（既定 0 = いつも NEE）
 #   make ILLUST=0 COAT_SPLIT=1 … 写実モードで最初の面の塗膜と下の色の両方を追う（二択の分散を消す splitting、既定 0）
 #   make SAMPLER=2 … ピクセル内のサンプル位置を低差異列に（0 = 乱数【既定】、1 = R2 列、2 = Sobol + Owen スクランブル）
 #   make icon         … 低解像度のお試しアイコン（8spp 256x256、test-icon.png）
@@ -29,12 +31,14 @@ SAMPLER  ?= 0
 COAT_QMIN ?= 0.5
 COAT_NEE ?= 0
 COAT_SPLIT ?= 0
+COAT_MIS_BETA ?= 1
+COAT_NEE_RATIO ?= 0
 SPP      ?= 8
 TARGET   := raytracer
 
 # ILLUST や METAL_FRESNEL、PIXEL_FILTER、DENOISE、SAMPLER などを変えたら作り直す（前回のビルド設定をファイルに残して比べる）
 BUILD_CFG := .build-config
-DEFS      := -DMURASAME_ILLUST=$(ILLUST) -DMURASAME_METAL_FRESNEL=$(METAL_FRESNEL) -DMURASAME_METAL_MS=$(METAL_MS) -DMURASAME_DISPERSION=$(DISPERSION) -DMURASAME_PIXEL_FILTER=$(PIXEL_FILTER) -DMURASAME_DENOISE=$(DENOISE) -DMURASAME_SAMPLER=$(SAMPLER) -DMURASAME_COAT_QMIN=$(COAT_QMIN) -DMURASAME_COAT_NEE=$(COAT_NEE) -DMURASAME_COAT_SPLIT=$(COAT_SPLIT)
+DEFS      := -DMURASAME_ILLUST=$(ILLUST) -DMURASAME_METAL_FRESNEL=$(METAL_FRESNEL) -DMURASAME_METAL_MS=$(METAL_MS) -DMURASAME_DISPERSION=$(DISPERSION) -DMURASAME_PIXEL_FILTER=$(PIXEL_FILTER) -DMURASAME_DENOISE=$(DENOISE) -DMURASAME_SAMPLER=$(SAMPLER) -DMURASAME_COAT_QMIN=$(COAT_QMIN) -DMURASAME_COAT_NEE=$(COAT_NEE) -DMURASAME_COAT_SPLIT=$(COAT_SPLIT) -DMURASAME_COAT_MIS_BETA=$(COAT_MIS_BETA) -DMURASAME_COAT_NEE_RATIO=$(COAT_NEE_RATIO)
 CFG_NOW   := $(CXX) $(CXXFLAGS) $(DEFS)
 $(shell [ "$$(cat $(BUILD_CFG) 2>/dev/null)" = "$(CFG_NOW)" ] || echo "$(CFG_NOW)" > $(BUILD_CFG))
 

@@ -1034,6 +1034,35 @@ Vec3 sample_environment(const Vec3& dir, bool with_lights = true) {
 #define MURASAME_COAT_NEE 0
 #endif
 constexpr bool COAT_NEE = MURASAME_COAT_NEE != 0;
+// MIS の重みの形（COAT_NEE のときだけ使う。make ILLUST=0 COAT_NEE=1 COAT_MIS_BETA=2）
+//   w_i = p_i^β / Σ_j p_j^β。β = 1 がバランス・ヒューリスティック【既定 = 従来どおり】、β = 2 がパワー・ヒューリスティック
+//   バランスは「どの手法の分散も、一番良い手法 + (1/2)·μ² より悪くならない」（Veach 1997 定理 9.2、1 サンプルずつの場合）。
+//   ところが COAT_SPLIT で BSDF 側がほぼ分散ゼロになると、その μ²/2 の「おまけ」のほうが主役になり、NEE を足すと逆に悪くなる
+//   （2026-12-30 の 8spp で 3.9 → 5.7）。パワーは p の大きい側にさらに重みを寄せ、まれに当たる光源サンプルの寄与を小さくする
+//   ので、片方の手法がとても良いときに強い（Veach 1997 9.2.3、PBRT v4 2.2.3 の PowerHeuristic、β = 2 が定番）
+#ifndef MURASAME_COAT_MIS_BETA
+#define MURASAME_COAT_MIS_BETA 1
+#endif
+constexpr int COAT_MIS_BETA = MURASAME_COAT_MIS_BETA;
+static_assert(COAT_MIS_BETA == 1 || COAT_MIS_BETA == 2, "COAT_MIS_BETA は 1（バランス）か 2（パワー）");
+// 光源サンプリングの自動切り替え（COAT_NEE のときだけ。make ILLUST=0 COAT_NEE=1 COAT_NEE_RATIO=0.5）
+//   r = 塗膜の反射の山の幅 ÷ ライトの山の幅 ≒ 2α ÷ (1/√e) = 2α√e（GGX の反射の広がりは微小面の広がり α の約 2 倍）
+//   r < COAT_NEE_RATIO のライトは、影レイを撃たず BSDF サンプリングだけにする（MIS の相手がいないので重みは 1）。
+//   2026-12-31 の調査: 今の蝶（α ≒ 0.015〜0.023）では r ≒ 0.14〜0.22（キー）/ 0.08〜0.13（リム）。山の外れ（GGX の裾）で
+//   光源サンプルが D ∝ 1/θ⁴ の急な坂を「当てずっぽう」で拾うので、NEE だけの寄与は分散がとても大きい。
+//   BSDF 側がほぼ完璧な COAT_SPLIT のときは、それを混ぜるだけで損をしていた。【既定 0 = 切り替えない（従来どおり）】
+#ifndef MURASAME_COAT_NEE_RATIO
+#define MURASAME_COAT_NEE_RATIO 0.0
+#endif
+constexpr double COAT_NEE_RATIO = MURASAME_COAT_NEE_RATIO;
+inline bool coat_nee_on(double alpha, double e) {
+    return COAT_NEE_RATIO <= 0.0 || 2.0 * alpha * std::sqrt(e) >= COAT_NEE_RATIO;
+}
+// 手法 a の MIS の重み（もう一方の手法の pdf が b）
+inline double mis_weight(double a, double b) {
+    if constexpr (COAT_MIS_BETA == 2) { a *= a; b *= b; }
+    return a / (a + b);
+}
 struct LobeLight { Vec3 axis; double e; Vec3 radiance; };   // 山の軸・鋭さ（cos の指数）・色 × 強さ
 inline LobeLight key_light() { return {KEY_DIR, 24.0, Vec3(1.0, 0.96, 0.90) * ENV_KEY}; }
 inline LobeLight rim_light() { return {RIM_DIR, 8.0, Vec3(0.85, 0.90, 1.0) * ENV_RIM}; }
@@ -1252,12 +1281,13 @@ struct PathStats {
 // tally:     nullptr でなければ、明るさの内訳を記録する（--path-stats。乱数の使い方は変えないので画像は同じ）
 Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, int max_depth,
            const HitRecord* first_hit = nullptr, PathTally* tally = nullptr,
-           bool allow_split = true, double init_coat_pdf = 0.0) {
+           bool allow_split = true, double init_coat_pdf = 0.0, double init_coat_alpha = 0.0) {
     Vec3 throughput(1.0);
     Vec3 radiance(0.0);
     bool specular_path = true;   // カメラから直接 or 鏡面反射で来た光線か
     int wl = -1;                 // 分散: この光線が運んでいる色（-1 = まだ全色、0/1/2 = R/G/B だけ）
     double coat_pdf = init_coat_pdf;   // COAT_NEE: 直前に塗膜で反射したなら、その方向を BSDF で引いた確率密度（0 = 違う）
+    double coat_alpha = init_coat_alpha;   // そのときの塗膜の α（COAT_NEE_RATIO の切り替えを、当たったときと同じ判断にするため）
 
     for (int depth = 0; depth < max_depth; ++depth) {
         HitRecord rec;
@@ -1265,14 +1295,18 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
         if (depth == 0 && first_hit) { rec = *first_hit; hit = true; }
         else hit = bvh.hit(r, rec);
         if (!hit && COAT_NEE && coat_pdf > 0.0) {
-            // 塗膜で反射して空に抜けた：なだらかな空はそのまま、ライトの山は MIS の重み p_B/(p_B + p_L) を掛けて足す
-            //   （残りの p_L/(p_B + p_L) のぶんは、塗膜に当たったときの光源サンプリングで足してある）
+            // 塗膜で反射して空に抜けた：なだらかな空はそのまま、ライトの山は MIS の重み w_B（β = 1 なら p_B/(p_B + p_L)）を掛けて足す
+            //   （残りの w_L = 1 − w_B のぶんは、塗膜に当たったときの光源サンプリングで足してある）
             Vec3 d = r.d.normalize();
             Vec3 sky = throughput * sample_environment(d, false);
             Vec3 lights(0.0);
             for (const LobeLight& L : {key_light(), rim_light()}) {
                 double pl = lobe_pdf(L, d);
-                if (pl > 0.0) lights = lights + L.radiance * (std::pow(d.dot(L.axis), L.e) * coat_pdf / (coat_pdf + pl));
+                if (pl > 0.0) {
+                    // 光源サンプリングをしなかったライトは、BSDF だけが受け持つので重み 1
+                    double w = coat_nee_on(coat_alpha, L.e) ? mis_weight(coat_pdf, pl) : 1.0;
+                    lights = lights + L.radiance * (std::pow(d.dot(L.axis), L.e) * w);
+                }
             }
             radiance = radiance + sky + throughput * lights;
             if (tally) {
@@ -1438,16 +1472,17 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
                 wo_l = wo_l.normalize();
                 if (COAT_NEE) {
                     // 光源サンプリング：キー/リムの山から方向を1本ずつ引き、塗膜の BRDF を掛けて影レイで足す
-                    //   寄与 = throughput · f·cos · (L/pdf_L) · w_L、w_L = pdf_L / (pdf_L + pdf_B)
+                    //   寄与 = throughput · f·cos · (L/pdf_L) · w_L、w_L = mis_weight(pdf_L, pdf_B)（β = 1 なら pdf_L / (pdf_L + pdf_B)）
                     for (const LobeLight& L : {key_light(), rim_light()}) {
                         double v1 = rng.next(), v2 = rng.next();
+                        if (!coat_nee_on(alpha, L.e)) continue;   // 塗膜がライトの山よりずっと鋭い → BSDF に任せる（乱数の使い方は変えない）
                         Vec3 wi = sample_lobe(L, v1, v2);
                         if (wi.dot(gn) <= 0.0) continue;
                         CoatEval ce = coat_eval(wo_l, Vec3(wi.dot(t), wi.dot(b), wi.dot(n)), alpha, mat.clearcoat, split);
                         if (ce.fcos <= 0.0) continue;
                         double pl = lobe_pdf(L, wi);
                         if (pl <= 0.0 || !visible(bvh, p_off, wi)) continue;
-                        Vec3 c = throughput * L.radiance * (2.0 * PI / (L.e + 1.0) * ce.fcos * pl / (pl + ce.pdf));
+                        Vec3 c = throughput * L.radiance * (2.0 * PI / (L.e + 1.0) * ce.fcos * mis_weight(pl, ce.pdf));
                         radiance = radiance + c;
                         if (tally) tally->src[SRC_COAT_NEE] = tally->src[SRC_COAT_NEE] + c;
                     }
@@ -1467,7 +1502,7 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
                             double cpdf = COAT_NEE ? ggx_D(m_l.z, alpha) / (4.0 * wo_l.z * (1.0 + lo)) : 0.0;
                             PathTally sub;
                             Vec3 c = trace(Ray{rec.pos + gn * 1e-4, next_dir}, bvh, mats, rng, max_depth - depth - 1,
-                                           nullptr, tally ? &sub : nullptr, false, cpdf);
+                                           nullptr, tally ? &sub : nullptr, false, cpdf, alpha);
                             radiance = radiance + w * c;
                             if (tally)
                                 for (int k = 0; k < SRC_COUNT; ++k) tally->src[k] = tally->src[k] + w * sub.src[k];
@@ -1486,7 +1521,7 @@ Vec3 trace(Ray r, const BVH& bvh, const std::vector<Material>& mats, RNG& rng, i
                     throughput = throughput * ((1.0 + lo) / (1.0 + lo + li));
                     if (COAT_QMIN > 0.0) throughput = throughput * (P / q);
                     // MIS 用に、この方向を BSDF で引いた確率密度を覚えておく（coat_eval の pdf と同じ式。h = m）
-                    if (COAT_NEE) coat_pdf = q * ggx_D(m_l.z, alpha) / (4.0 * wo_l.z * (1.0 + lo));
+                    if (COAT_NEE) { coat_pdf = q * ggx_D(m_l.z, alpha) / (4.0 * wo_l.z * (1.0 + lo)); coat_alpha = alpha; }
                     r = {rec.pos + gn * 1e-4, next_dir};
                     specular_path = true;
                 } else if (COAT_QMIN > 0.0) {
@@ -1898,6 +1933,7 @@ int main(int argc, char** argv) {
     //       ./render 4 256 256 icon --heatmap --heatmap-scale=130  … 黄色の値を固定（変更前後を同じ目盛りで比べる）
     //       ./render 64 512 512 icon --camera cameras/example.txt … カメラ（構図）を key=value のファイルで上書き
     //       （カメラ設定に aperture = 0.02 / focus = 0 を書くと被写界深度。cameras/dof.txt）
+    //       ./render 4096 256 256 icon --seed 2 -o ref.png … 乱数の種を変える（収束の計測で「別の乱数で作った正解」に）
     //       ./render 64 512 512 icon --presplit      … 細長い三角形を箱ごと分けてから BVH を作る（=8 と同じ。--presplit=4 など）
     // -o などのオプションを先に取り除き、残りを従来どおり位置で解釈する（既存の引数の意味は変えない）
     std::string out_path;   // 空なら従来どおり日時から名前を作る
@@ -1907,6 +1943,7 @@ int main(int argc, char** argv) {
     double heat_scale = 0.0;   // --heatmap-scale=N: 黄色にする値を固定（0 = 上位 1% に自動で合わせる）
     bool PATH_STATS = false; // --path-stats: 1 サンプルの明るさの内訳（どの層・どの光から来たか）を表示（画像は同じ）
     bool BVH_STATS = false; // --bvh-stats: BVH を作ったあとに統計を表示（描画はいつもどおり行う）
+    uint64_t SEED = 1337;   // --seed N: ピクセルごとの乱数の種に混ぜる値（既定 1337 = 従来どおりの画像。正解画像を「別の乱数」で作るときに）
     double PRESPLIT = 0.0;  // --presplit[=しきい値]: 箱のムダがしきい値を超える細長い三角形を BVH 構築前に箱ごと分ける（0 = しない）
     std::vector<std::string> args;
     for (int i = 1; i < argc; ++i) {
@@ -1925,6 +1962,12 @@ int main(int argc, char** argv) {
                 return 1;
             }
             camera_path = argv[++i];
+        } else if (a == "--seed") {
+            if (i + 1 >= argc) {
+                std::cerr << "--seed のあとに整数を書いてください（例: --seed 2）" << std::endl;
+                return 1;
+            }
+            SEED = std::strtoull(argv[++i], nullptr, 10);
         } else if (a == "--presplit") {
             PRESPLIT = 8.0;
         } else if (a.rfind("--presplit=", 0) == 0) {
@@ -2212,7 +2255,7 @@ int main(int argc, char** argv) {
         const int x1 = std::min(W, x0 + TILE), y1 = std::min(H, y0 + TILE);
         for (int y = y0; y < y1; ++y) {
             for (int x = x0; x < x1; ++x) {
-                RNG rng = RNG::for_pixel(x, y);   // ピクセルごとに独立した乱数
+                RNG rng = RNG::for_pixel(x, y, SEED);   // ピクセルごとに独立した乱数（--seed で種を変えられる）
                 const PixelSampler psamp(x, y);   // SAMPLER = 1/2 のときのピクセル内の位置（低差異列）
                 Vec3 col(0);
                 double lum_sq = 0;   // デノイズ用: 明るさの2乗の和（分散の推定）

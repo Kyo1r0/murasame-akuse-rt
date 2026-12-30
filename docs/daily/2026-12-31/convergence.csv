@@ -1,0 +1,33 @@
+# 写実モード 256x256 アイコン、背景を除く RMSE（8bit）。正解 = COAT_SPLIT=1 の 4096spp（--seed 2）。描画時間は 2 スレッド
+# 下の段（rough_*）は実験: 蝶と鈴の塗膜を roughness 0.5 にしたもの。正解は同じ設定の split 2048spp（--seed 2）
+variant,spp,rmse,render_s
+split,8,3.923,0.27
+split,32,1.978,1.21
+split,128,1.065,4.63
+split+nee(beta1),8,5.667,0.45
+split+nee(beta1),32,2.826,1.69
+split+nee(beta1),128,1.451,6.50
+split+nee(beta2),8,5.390,0.45
+split+nee(beta2),32,2.658,1.64
+split+nee(beta2),128,1.370,6.57
+split+nee(ratio0.5),8,3.944,0.34
+split+nee(ratio0.5),32,2.008,1.15
+split+nee(ratio0.5),128,1.064,4.52
+nee_only(no split),8,14.739,0.33
+nee_only(no split),32,6.943,1.25
+nee_only(no split),128,3.419,4.82
+nee_only(ratio0.5),8,15.169,0.21
+nee_only(ratio0.5),32,6.985,0.78
+nee_only(ratio0.5),128,3.444,3.01
+rough_split,8,11.913,0.35
+rough_split,32,6.051,1.31
+rough_split,128,3.099,4.98
+rough_split+nee(beta1),8,6.059,0.48
+rough_split+nee(beta1),32,3.129,1.79
+rough_split+nee(beta1),128,1.698,5.77
+rough_split+nee(beta2),8,5.842,0.48
+rough_split+nee(beta2),32,3.016,1.82
+rough_split+nee(beta2),128,1.656,7.07
+rough_split+nee(ratio0.5),8,6.059,0.48
+rough_split+nee(ratio0.5),32,3.129,1.72
+rough_split+nee(ratio0.5),128,1.698,7.06
