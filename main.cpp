@@ -144,7 +144,15 @@ bool intersect_triangle(const Ray& r, const Triangle& tri, double t_max, HitReco
 struct TraversalStats {
     int nodes = 0;   // 取り出して箱の判定をしたノード数
     int tris = 0;    // 交差判定をした三角形の数
+    int rays = 0;        // 走査したレイの本数（--heatmap=path 用）
+    int any_rays = 0;    // そのうち影レイ（any-hit）の本数
+    int any_nodes = 0;   // 影レイで調べたノード数
 };
+
+// --heatmap=path 用: nullptr でなければ、このスレッドの BVH::hit / occluded が全部ここに数える
+//   trace の中の2本目以降のレイ（反射・屈折・影レイ・NEE・split の枝）まで、呼び出し側を書き換えずに数えるため。
+//   通常の描画では nullptr のまま（走査1回につき分岐が1つ増えるだけ）
+thread_local TraversalStats* g_trav_count = nullptr;
 
 struct BVHNode {
     AABB box;
@@ -276,9 +284,16 @@ public:
     }
 
     // 一番手前の交差を探す
-    bool hit(const Ray& r, HitRecord& rec) const { return traverse<false>(r, rec, false, nullptr); }
+    bool hit(const Ray& r, HitRecord& rec) const {
+        if (g_trav_count) return traverse<true>(r, rec, false, g_trav_count);   // --heatmap=path のときだけ
+        return traverse<false>(r, rec, false, nullptr);
+    }
     // 何かに当たるかだけ知りたい（影の判定）。最初に見つかった時点で終わる
-    bool occluded(const Ray& r) const { HitRecord tmp; return traverse<false>(r, tmp, true, nullptr); }
+    bool occluded(const Ray& r) const {
+        HitRecord tmp;
+        if (g_trav_count) return traverse<true>(r, tmp, true, g_trav_count);
+        return traverse<false>(r, tmp, true, nullptr);
+    }
     // hit と同じだが、調べたノード数・三角形数を数える（ヒートマップ用。通常の描画では使わない）
     bool hit_counted(const Ray& r, HitRecord& rec, TraversalStats& st) const { return traverse<true>(r, rec, false, &st); }
     // occluded と同じだが数える（--heatmap=shadow 用）
@@ -427,9 +442,10 @@ private:
         int sp = 0;
         stack[sp++] = 0;
         bool found = false;
+        if constexpr (COUNT) { st->rays++; st->any_rays += any_hit; }
         while (sp > 0) {
             const BVHNode& node = nodes[stack[--sp]];
-            if constexpr (COUNT) st->nodes++;
+            if constexpr (COUNT) { st->nodes++; st->any_nodes += any_hit; }
             if (!hit_box(node.box, r.o, inv, 1e-6, rec.t)) continue;
             if (node.count > 0) {
                 if constexpr (COUNT) st->tris += node.count;
@@ -1647,6 +1663,7 @@ enum class HeatMetric {
     Tris,     // 1本目のレイで交差判定をした三角形の数（--heatmap=tris）
     Shadow,   // 1本目 + 当たった点からキー/リムへの影レイ2本のノード数の合計（--heatmap=shadow）
     Bloat,    // 1本目に当たった三角形の「箱のムダ」(AABB 表面積 ÷ 面積×2) の log2（--heatmap=bloat）
+    Path,     // 1サンプルの経路全体（1本目 + 反射・屈折 + 影レイ + NEE）で調べたノード数の合計（--heatmap=path）
 };
 
 bool parse_heat_metric(const std::string& name, HeatMetric& m) {
@@ -1654,11 +1671,13 @@ bool parse_heat_metric(const std::string& name, HeatMetric& m) {
     else if (name == "tris") m = HeatMetric::Tris;
     else if (name == "shadow") m = HeatMetric::Shadow;
     else if (name == "bloat") m = HeatMetric::Bloat;
+    else if (name == "path") m = HeatMetric::Path;
     else return false;
     return true;
 }
 
 int render_heatmap(const BVH& bvh, int W, int H, int SPP, bool ICON, HeatMetric metric, double fixed_scale,
+                   const std::vector<Material>& mats, const std::vector<std::string>& mat_names, uint64_t seed,
                    const Vec3& cam_pos,
                    const Vec3& forward, const Vec3& right, const Vec3& up, double half_w, double half_h,
                    const std::string& out_path, double t_render) {
@@ -1667,13 +1686,51 @@ int render_heatmap(const BVH& bvh, int W, int H, int SPP, bool ICON, HeatMetric 
     std::vector<double> cost((size_t)W * H, 0.0), node_cost((size_t)W * H, 0.0),
                         tri_cost((size_t)W * H, 0.0), shadow_cost((size_t)W * H, 0.0);
     const char* metric_name = metric == HeatMetric::Tris ? "tris" : metric == HeatMetric::Shadow ? "shadow"
-                            : metric == HeatMetric::Bloat ? "bloat" : "nodes";
+                            : metric == HeatMetric::Bloat ? "bloat" : metric == HeatMetric::Path ? "path" : "nodes";
+    // --heatmap=path の内訳（スレッドごと）: [0] 全体、[1 + m] = 最初に当たったマテリアル m。背景は [1 + mats.size()]
+    struct PathCost { double samples = 0, nodes = 0, first = 0, rays = 0, any_rays = 0, any_nodes = 0; };
+    const size_t n_pc = mats.size() + 2;
+    std::vector<std::vector<PathCost>> path_cost(metric == HeatMetric::Path ? omp_get_max_threads() : 0,
+                                                 std::vector<PathCost>(n_pc));
     std::vector<double> bloat_sum((size_t)W * H, 0.0);
     std::vector<int> bloat_n((size_t)W * H, 0);
     std::cout << "Heatmap[" << metric_name << "] " << W << "x" << H << " (" << spp << " rays/pixel)..." << std::endl;
     #pragma omp parallel for schedule(dynamic, 1)
     for (int y = 0; y < H; ++y) {
         for (int x = 0; x < W; ++x) {
+            if (metric == HeatMetric::Path) {
+                // 本当の描画と同じ trace を呼び、その中で走査した全部のレイを g_trav_count に数える
+                //   （ピクセル内の位置は乱数、ピンホール。色は捨てる。描画の乱数の使い方とは同じでなくてよい）
+                std::vector<PathCost>& pc = path_cost[omp_get_thread_num()];
+                RNG rng = RNG::for_pixel(x, y, seed);
+                TraversalStats all;
+                for (int s = 0; s < spp; ++s) {
+                    double u = ((x + rng.next()) / W * 2.0 - 1.0) * half_w;
+                    double v = ((1.0 - (y + rng.next()) / H) * 2.0 - 1.0) * half_h;
+                    Ray cam_ray{cam_pos, (forward + right * u + up * v).normalize()};
+                    TraversalStats one;
+                    g_trav_count = &one;
+                    HitRecord probe;
+                    bool hit = bvh.hit(cam_ray, probe);
+                    int first_nodes = one.nodes;
+                    // 1本目は上の probe で数えたので trace に渡す（二重に数えない）。背景は空を足すだけで BVH を使わないので呼ばない
+                    if (hit) trace(cam_ray, bvh, mats, rng, 10, &probe);
+                    g_trav_count = nullptr;
+                    size_t m = hit && probe.mat_id >= 0 && probe.mat_id < (int)mats.size() ? 1 + probe.mat_id : n_pc - 1;
+                    for (size_t k : {(size_t)0, m}) {
+                        pc[k].samples += 1; pc[k].nodes += one.nodes; pc[k].first += first_nodes;
+                        pc[k].rays += one.rays; pc[k].any_rays += one.any_rays; pc[k].any_nodes += one.any_nodes;
+                    }
+                    all.nodes += one.nodes; all.tris += one.tris; all.any_nodes += one.any_nodes;
+                    node_cost[(size_t)y * W + x] += first_nodes;
+                }
+                size_t i = (size_t)y * W + x;
+                node_cost[i] /= spp;
+                tri_cost[i] = (double)all.tris / spp;
+                shadow_cost[i] = (double)all.any_nodes / spp;
+                cost[i] = (double)all.nodes / spp;
+                continue;
+            }
             RNG rng = RNG::for_pixel(x, y);
             TraversalStats st, sh;   // st = 1本目、sh = 影レイ
             for (int s = 0; s < spp; ++s) {
@@ -1748,6 +1805,35 @@ int render_heatmap(const BVH& bvh, int W, int H, int SPP, bool ICON, HeatMetric 
         double avg = bn ? bs / bn : 0.0;
         std::printf("Heatmap[bloat]: 当たった三角形の箱のムダ log2 平均 %.2f（%.1f 倍相当、モデルの上だけ）/ 黄色 = 64 倍以上\n",
                     avg, std::pow(2.0, avg));
+    } else if (metric == HeatMetric::Path) {
+        std::vector<PathCost> t(n_pc);
+        for (const auto& pc : path_cost)
+            for (size_t k = 0; k < n_pc; ++k) {
+                t[k].samples += pc[k].samples; t[k].nodes += pc[k].nodes; t[k].first += pc[k].first;
+                t[k].rays += pc[k].rays; t[k].any_rays += pc[k].any_rays; t[k].any_nodes += pc[k].any_nodes;
+            }
+        const PathCost& a = t[0];
+        double ns = std::max(1.0, a.samples);
+        std::printf("Heatmap[path]: 1サンプルあたり ノード 平均 %.1f（1本目 %.1f / 2本目以降の反射・屈折 %.1f / 影レイ %.1f）、"
+                    "レイ %.2f 本（うち影レイ %.2f 本）/ ピクセルの最大 %.1f（黄色 = %.0f ノード以上）\n",
+                    a.nodes / ns, a.first / ns, (a.nodes - a.first - a.any_nodes) / ns, a.any_nodes / ns,
+                    a.rays / ns, a.any_rays / ns, mx, scale);
+        // 背景のサンプル（1本目だけで終わる）を除いた「モデルに当たったサンプル」だけの平均も出す（アイコンは背景が 8 割）
+        const PathCost& bg = t[n_pc - 1];
+        double nm_s = a.samples - bg.samples;
+        if (nm_s > 0)
+            std::printf("  モデルの上だけ: ノード %.1f（1本目 %.1f / 2本目以降 %.1f / 影レイ %.1f）、レイ %.2f 本（うち影レイ %.2f 本）\n",
+                        (a.nodes - bg.nodes) / nm_s, (a.first - bg.first) / nm_s,
+                        (a.nodes - a.first - a.any_nodes - (bg.nodes - bg.first - bg.any_nodes)) / nm_s,
+                        (a.any_nodes - bg.any_nodes) / nm_s, (a.rays - bg.rays) / nm_s, (a.any_rays - bg.any_rays) / nm_s);
+        std::printf("  最初に当たった物         サンプル%%   ノード/サンプル   レイ/サンプル   ノードの割合%%\n");
+        for (size_t k = 1; k < n_pc; ++k) {
+            const PathCost& c = t[k];
+            if (c.samples <= 0) continue;
+            std::string nm = k == n_pc - 1 ? "(背景)" : k - 1 < mat_names.size() ? mat_names[k - 1] : "(default)";
+            std::printf("  %-22s %8.2f   %14.1f   %12.2f   %10.2f\n", nm.c_str(), 100.0 * c.samples / ns,
+                        c.nodes / c.samples, c.rays / c.samples, 100.0 * c.nodes / std::max(1.0, a.nodes));
+        }
     } else {
         std::printf("Heatmap[shadow]: 1ピクセルあたり ノード 平均 %.1f（1本目 %.1f + 影レイ2本 %.1f）/ 最大 %.1f（黄色 = %.0f ノード以上）\n",
                     sum / n, sum_n / n, sum_s / n, mx, scale);
@@ -1930,6 +2016,7 @@ int main(int argc, char** argv) {
     //       ./render 8 256 256 icon --bvh-stats      … BVH の質（SAH コスト・葉の大きさ・三角形の箱のムダ）を表示
     //       ./render 16 256 256 icon --path-stats    … 明るさとノイズの内訳（どの層・どの光から来たか）を表示（写実モードの白い粒の調査）
     //       ./render 4 256 256 icon --heatmap=bloat  … 当たった三角形の「箱のムダ」を色にする
+    //       ./render 8 256 256 icon --heatmap=path   … 経路全体（反射・屈折・影レイ・NEE まで）のノード数（写実モードの重い所）
     //       ./render 4 256 256 icon --heatmap --heatmap-scale=130  … 黄色の値を固定（変更前後を同じ目盛りで比べる）
     //       ./render 64 512 512 icon --camera cameras/example.txt … カメラ（構図）を key=value のファイルで上書き
     //       （カメラ設定に aperture = 0.02 / focus = 0 を書くと被写界深度。cameras/dof.txt）
@@ -1985,7 +2072,7 @@ int main(int argc, char** argv) {
         } else if (a.rfind("--heatmap=", 0) == 0) {
             HEATMAP = true;
             if (!parse_heat_metric(a.substr(10), heat_metric)) {
-                std::cerr << "--heatmap= のあとは nodes / tris / shadow / bloat のどれかにしてください: " << a << std::endl;
+                std::cerr << "--heatmap= のあとは nodes / tris / shadow / bloat / path のどれかにしてください: " << a << std::endl;
                 return 1;
             }
         } else {
@@ -2206,7 +2293,9 @@ int main(int argc, char** argv) {
 
     std::vector<unsigned char> img((size_t)W * H * 3);
 
-    if (HEATMAP) return render_heatmap(bvh, W, H, SPP, ICON, heat_metric, heat_scale, cam_pos, forward, right, up, half_w, half_h,
+    std::vector<std::string> heat_names;
+    for (const auto& m : obj_mats) heat_names.push_back(m.name);
+    if (HEATMAP) return render_heatmap(bvh, W, H, SPP, ICON, heat_metric, heat_scale, mats, heat_names, SEED, cam_pos, forward, right, up, half_w, half_h,
                                        out_path, t_render);
 
     std::cout << "Rendering " << W << "x" << H << " (" << SPP << " spp) with "
