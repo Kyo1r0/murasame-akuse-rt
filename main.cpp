@@ -147,6 +147,11 @@ struct TraversalStats {
     int rays = 0;        // 走査したレイの本数（--heatmap=path 用）
     int any_rays = 0;    // そのうち影レイ（any-hit）の本数
     int any_nodes = 0;   // 影レイで調べたノード数
+    int lb_rays = 0;     // ライトバッファ（LIGHT_BUFFER）で答えた影レイの本数（BVH を走査しない）
+    int lb_tris = 0;     // そのとき交差判定した三角形の数
+    int lb_occ = 0;      // そのうち影だった本数
+    int any_occ = 0;     // 影レイのうち、実際に何かにさえぎられた（影だった）本数
+    int any_occ_nodes = 0;   // その「影だった」影レイで調べたノード数（残りは何にも当たらず光が届いた影レイ）
 };
 
 // --heatmap=path 用: nullptr でなければ、このスレッドの BVH::hit / occluded が全部ここに数える
@@ -442,7 +447,8 @@ private:
         int sp = 0;
         stack[sp++] = 0;
         bool found = false;
-        if constexpr (COUNT) { st->rays++; st->any_rays += any_hit; }
+        int nodes0 = 0;
+        if constexpr (COUNT) { st->rays++; st->any_rays += any_hit; nodes0 = st->nodes; }
         while (sp > 0) {
             const BVHNode& node = nodes[stack[--sp]];
             if constexpr (COUNT) { st->nodes++; st->any_nodes += any_hit; }
@@ -453,7 +459,7 @@ private:
                     if (intersect_triangle(r, tris[node.start + i], rec.t, rec)) {
                         rec.prim = node.start + i;
                         found = true;
-                        if (any_hit) return true;
+                        if (any_hit) { if constexpr (COUNT) { st->any_occ++; st->any_occ_nodes += st->nodes - nodes0; } return true; }
                     }
                 }
                 continue;
@@ -1209,8 +1215,147 @@ struct GGXEnergy {
     }
 };
 
+// ライトバッファ（既定 1 = 使う。make LIGHT_BUFFER=0 で従来の「毎回 BVH を走査」）
+//   キー/リムの影レイは、どの点から撃っても方向がいつも同じ（KEY_DIR / RIM_DIR。平行光と同じ）。
+//   そこで光の方向に垂直な平面に全部の三角形を投影し、その平面を細かいマス目に分けて、
+//   「マスごとに、そこに影を落としうる三角形の一覧」を先に作っておく（光の向きの奥行きの大きい順に並べる）。
+//   影レイは、始点を投影したマス1つの一覧だけを調べればよい。しかも始点より光の側（奥行きが大きい）の
+//   三角形だけが当たりうるので、並びの途中で打ち切れる。
+//   2027-01-02 の計測: 影レイの 99.7% は何にも当たらない（光が届く）のに、BVH では1本あたり約 93 ノードを
+//   調べていた。「何にも当たらない」ことを確かめるのが一番重い ── BVH は空間をたどって確かめるしかないが、
+//   ライトバッファは「このマスの上には、始点より光の側に三角形が k 個しかない」と一覧で分かる。
+//   登録は保守的（少しでも重なりうるマスには入れる）、判定は BVH と同じ intersect_triangle なので、
+//   影かどうかの答えは BVH と同じ → 画像はピクセル単位で変わらない。
+//   参考: Haines & Greenberg 1986「The Light Buffer: A Shadow-Testing Accelerator」(IEEE CG&A)、
+//         PBRT v4 には無いが、考え方はシャドウマップ（Williams 1978）を「一覧 + 正確な交差判定」にしたもの
+#ifndef MURASAME_LIGHT_BUFFER
+#define MURASAME_LIGHT_BUFFER 1
+#endif
+constexpr bool LIGHT_BUFFER = MURASAME_LIGHT_BUFFER != 0;
+
+struct LightBuffer {
+    Vec3 L, U, V;                 // 光の方向と、それに垂直な平面の軸
+    double u0 = 0, v0 = 0, inv_cell = 0, eps = 0;
+    int gu = 0, gv = 0;           // マスの数（横・縦）
+    std::vector<int> start;       // マス c の一覧は idx[start[c] .. start[c+1])
+    std::vector<int> idx;         // bvh.tris の添字（マスの中で奥行きの大きい順）
+    std::vector<double> dmax;     // その三角形の、光の向きの奥行きの最大値（打ち切りに使う）
+    bool ready() const { return gu > 0; }
+
+    void build(const BVH& bvh, const Vec3& dir, int res) {
+        L = dir;
+        onb(L, U, V);
+        // --presplit では同じ三角形が複数の葉に入っているので、1回だけ登録する
+        std::vector<int> uniq;
+        {
+            std::vector<char> seen(bvh.num_input_tris, 0);
+            for (int i = 0; i < (int)bvh.tris.size(); ++i) {
+                int t = bvh.ref_tri.empty() ? i : bvh.ref_tri[i];
+                if (!seen[t]) { seen[t] = 1; uniq.push_back(i); }
+            }
+        }
+        const int n = (int)uniq.size();
+        std::vector<double> pu(3 * (size_t)n), pv(3 * (size_t)n), dm(n);
+        double umin = INF, umax = -INF, vmin = INF, vmax = -INF;
+        for (int k = 0; k < n; ++k) {
+            const Triangle& t = bvh.tris[uniq[k]];
+            const Vec3* vs[3] = {&t.v0, &t.v1, &t.v2};
+            double d = -INF;
+            for (int j = 0; j < 3; ++j) {
+                double a = vs[j]->dot(U), b = vs[j]->dot(V);
+                pu[3 * k + j] = a; pv[3 * k + j] = b;
+                umin = std::min(umin, a); umax = std::max(umax, a);
+                vmin = std::min(vmin, b); vmax = std::max(vmax, b);
+                d = std::max(d, vs[j]->dot(L));
+            }
+            dm[k] = d;
+        }
+        if (n == 0) return;
+        double ext = std::max(umax - umin, vmax - vmin);
+        eps = 1e-6 * std::max(ext, 1e-12);   // 丸め誤差のぶんの余白（登録は必ず広めに）
+        double cell = std::max(ext, 1e-12) / res;
+        inv_cell = 1.0 / cell;
+        u0 = umin - 2 * eps; v0 = vmin - 2 * eps;
+        gu = std::max(1, (int)std::ceil((umax - u0 + 2 * eps) * inv_cell));
+        gv = std::max(1, (int)std::ceil((vmax - v0 + 2 * eps) * inv_cell));
+        // 三角形ごとに、重なるマスを数える → 置き場を確保 → 書き込む（2回同じ判定をする）
+        auto for_cells = [&](int k, auto&& f) {
+            const double* a = &pu[3 * k]; const double* b = &pv[3 * k];
+            double lo_u = std::min({a[0], a[1], a[2]}) - eps, hi_u = std::max({a[0], a[1], a[2]}) + eps;
+            double lo_v = std::min({b[0], b[1], b[2]}) - eps, hi_v = std::max({b[0], b[1], b[2]}) + eps;
+            int x0 = std::max(0, (int)std::floor((lo_u - u0) * inv_cell)), x1 = std::min(gu - 1, (int)std::floor((hi_u - u0) * inv_cell));
+            int y0 = std::max(0, (int)std::floor((lo_v - v0) * inv_cell)), y1 = std::min(gv - 1, (int)std::floor((hi_v - v0) * inv_cell));
+            // 辺ごとの分離軸（2次元の三角形とマスの長方形の SAT）。投影が潰れた三角形は箱だけで判定（保守的）
+            double area2 = (a[1] - a[0]) * (b[2] - b[0]) - (a[2] - a[0]) * (b[1] - b[0]);
+            bool use_edges = std::abs(area2) > 1e-14 * ext * ext;
+            double s = area2 > 0 ? 1.0 : -1.0;
+            for (int y = y0; y <= y1; ++y)
+                for (int x = x0; x <= x1; ++x) {
+                    if (use_edges) {
+                        double cu0 = u0 + x * cell - eps, cu1 = u0 + (x + 1) * cell + eps;
+                        double cv0 = v0 + y * cell - eps, cv1 = v0 + (y + 1) * cell + eps;
+                        bool sep = false;
+                        for (int e = 0; e < 3 && !sep; ++e) {
+                            int e1 = (e + 1) % 3;
+                            // 内側を向いた辺の法線 (nu, nv)。マスの4隅がどれも外側なら重ならない
+                            double nu = -(b[e1] - b[e]) * s, nv = (a[e1] - a[e]) * s;
+                            double best = std::max({nu * (cu0 - a[e]) + nv * (cv0 - b[e]), nu * (cu1 - a[e]) + nv * (cv0 - b[e]),
+                                                    nu * (cu0 - a[e]) + nv * (cv1 - b[e]), nu * (cu1 - a[e]) + nv * (cv1 - b[e])});
+                            if (best < -eps * (std::abs(nu) + std::abs(nv))) sep = true;
+                        }
+                        if (sep) continue;
+                    }
+                    f(y * gu + x);
+                }
+        };
+        std::vector<int> cnt((size_t)gu * gv + 1, 0);
+        for (int k = 0; k < n; ++k) for_cells(k, [&](int c) { cnt[c]++; });
+        start.assign((size_t)gu * gv + 1, 0);
+        for (size_t c = 0; c < (size_t)gu * gv; ++c) start[c + 1] = start[c] + cnt[c];
+        idx.assign(start.back(), 0);
+        std::vector<int> fill(start.begin(), start.end() - 1);
+        for (int k = 0; k < n; ++k) for_cells(k, [&](int c) { idx[fill[c]++] = k; });
+        // マスの中を奥行きの大きい順に（光に近い順。始点より奥の三角形は当たらないので途中で打ち切れる）
+        #pragma omp parallel for schedule(dynamic, 64)
+        for (int c = 0; c < gu * gv; ++c)
+            std::sort(idx.begin() + start[c], idx.begin() + start[c + 1], [&](int p, int q) { return dm[p] > dm[q]; });
+        dmax.resize(idx.size());
+        for (size_t i = 0; i < idx.size(); ++i) { dmax[i] = dm[idx[i]]; idx[i] = uniq[idx[i]]; }
+    }
+
+    // BVH::occluded と同じ答え（r.d は L そのもの）
+    bool occluded(const BVH& bvh, const Ray& r) const {
+        if (g_trav_count) { g_trav_count->rays++; g_trav_count->any_rays++; g_trav_count->lb_rays++; }
+        double x = (r.o.dot(U) - u0) * inv_cell, y = (r.o.dot(V) - v0) * inv_cell;
+        if (!(x >= 0 && y >= 0 && x < gu && y < gv)) return false;   // 投影がどの三角形の外 → 何にも当たらない
+        int c = (int)y * gu + (int)x;
+        // 当たるなら交点の奥行きは 始点の奥行き + t（t > 1e-6）。それより手前（小さい）の三角形は当たらない
+        double d0 = r.o.dot(L) - eps;
+        HitRecord tmp;
+        for (int i = start[c]; i < start[c + 1]; ++i) {
+            if (dmax[i] <= d0) break;
+            if (g_trav_count) g_trav_count->lb_tris++;
+            if (intersect_triangle(r, bvh.tris[idx[i]], INF, tmp)) {
+                if (g_trav_count) g_trav_count->lb_occ++;
+                return true;
+            }
+        }
+        return false;
+    }
+};
+LightBuffer g_lb_key, g_lb_rim;   // main で BVH を作ったあとに作る
+#ifndef MURASAME_LIGHT_BUFFER_RES
+#define MURASAME_LIGHT_BUFFER_RES 512
+#endif
+constexpr int LIGHT_BUFFER_RES = MURASAME_LIGHT_BUFFER_RES;   // マスの数（長い辺）。多いほど1マスの三角形が減るが、作る時間とメモリが増える
+
 // 光源の方向に何もなければ true（影の判定）
 bool visible(const BVH& bvh, const Vec3& p, const Vec3& dir) {
+    if constexpr (LIGHT_BUFFER) {
+        // 呼び出し側が KEY_DIR / RIM_DIR そのもの（同じ変数）を渡したときだけ使う（NEE のように方向が毎回違う影レイは BVH）
+        if (&dir == &KEY_DIR && g_lb_key.ready()) return !g_lb_key.occluded(bvh, {p, dir});
+        if (&dir == &RIM_DIR && g_lb_rim.ready()) return !g_lb_rim.occluded(bvh, {p, dir});
+    }
     return !bvh.occluded({p, dir});
 }
 
@@ -1688,7 +1833,7 @@ int render_heatmap(const BVH& bvh, int W, int H, int SPP, bool ICON, HeatMetric 
     const char* metric_name = metric == HeatMetric::Tris ? "tris" : metric == HeatMetric::Shadow ? "shadow"
                             : metric == HeatMetric::Bloat ? "bloat" : metric == HeatMetric::Path ? "path" : "nodes";
     // --heatmap=path の内訳（スレッドごと）: [0] 全体、[1 + m] = 最初に当たったマテリアル m。背景は [1 + mats.size()]
-    struct PathCost { double samples = 0, nodes = 0, first = 0, rays = 0, any_rays = 0, any_nodes = 0; };
+    struct PathCost { double samples = 0, nodes = 0, first = 0, rays = 0, any_rays = 0, any_nodes = 0, lb_rays = 0, lb_tris = 0, lb_occ = 0, any_occ = 0, any_occ_nodes = 0; };
     const size_t n_pc = mats.size() + 2;
     std::vector<std::vector<PathCost>> path_cost(metric == HeatMetric::Path ? omp_get_max_threads() : 0,
                                                  std::vector<PathCost>(n_pc));
@@ -1720,6 +1865,7 @@ int render_heatmap(const BVH& bvh, int W, int H, int SPP, bool ICON, HeatMetric 
                     for (size_t k : {(size_t)0, m}) {
                         pc[k].samples += 1; pc[k].nodes += one.nodes; pc[k].first += first_nodes;
                         pc[k].rays += one.rays; pc[k].any_rays += one.any_rays; pc[k].any_nodes += one.any_nodes;
+                        pc[k].lb_rays += one.lb_rays; pc[k].lb_tris += one.lb_tris; pc[k].lb_occ += one.lb_occ; pc[k].any_occ += one.any_occ; pc[k].any_occ_nodes += one.any_occ_nodes;
                     }
                     all.nodes += one.nodes; all.tris += one.tris; all.any_nodes += one.any_nodes;
                     node_cost[(size_t)y * W + x] += first_nodes;
@@ -1811,6 +1957,7 @@ int render_heatmap(const BVH& bvh, int W, int H, int SPP, bool ICON, HeatMetric 
             for (size_t k = 0; k < n_pc; ++k) {
                 t[k].samples += pc[k].samples; t[k].nodes += pc[k].nodes; t[k].first += pc[k].first;
                 t[k].rays += pc[k].rays; t[k].any_rays += pc[k].any_rays; t[k].any_nodes += pc[k].any_nodes;
+                t[k].lb_rays += pc[k].lb_rays; t[k].lb_tris += pc[k].lb_tris; t[k].lb_occ += pc[k].lb_occ; t[k].any_occ += pc[k].any_occ; t[k].any_occ_nodes += pc[k].any_occ_nodes;
             }
         const PathCost& a = t[0];
         double ns = std::max(1.0, a.samples);
@@ -1826,7 +1973,20 @@ int render_heatmap(const BVH& bvh, int W, int H, int SPP, bool ICON, HeatMetric 
                         (a.nodes - bg.nodes) / nm_s, (a.first - bg.first) / nm_s,
                         (a.nodes - a.first - a.any_nodes - (bg.nodes - bg.first - bg.any_nodes)) / nm_s,
                         (a.any_nodes - bg.any_nodes) / nm_s, (a.rays - bg.rays) / nm_s, (a.any_rays - bg.any_rays) / nm_s);
-        std::printf("  最初に当たった物         サンプル%%   ノード/サンプル   レイ/サンプル   ノードの割合%%\n");
+        if (a.any_rays > 0) {
+            // 影レイのうち実際に影だった割合（ライトバッファで答えた分も含む）と、BVH で走査した影レイの内訳
+            double bvh_rays = a.any_rays - a.lb_rays, lit = bvh_rays - a.any_occ;
+            std::printf("  影レイのうち影だった割合 %.2f%%（残りは何にも当たらず光が届いた）\n",
+                        100.0 * (a.any_occ + a.lb_occ) / a.any_rays);
+            if (bvh_rays > 0)
+                std::printf("  BVH で走査した影レイ %.0f 本: 影だった 1本あたり %.1f ノード / 光が届いた 1本あたり %.1f ノード（影レイのノードの %.1f%%）\n",
+                            bvh_rays, a.any_occ > 0 ? a.any_occ_nodes / a.any_occ : 0.0, lit > 0 ? (a.any_nodes - a.any_occ_nodes) / lit : 0.0,
+                            100.0 * (a.any_nodes - a.any_occ_nodes) / std::max(1.0, a.any_nodes));
+        }
+        if (a.lb_rays > 0)
+            std::printf("  ライトバッファ: 影レイの %.1f%% を BVH を使わずに判定（1本あたり三角形 %.2f 個）\n",
+                        100.0 * a.lb_rays / std::max(1.0, a.any_rays), a.lb_tris / a.lb_rays);
+        std::printf("  最初に当たった物        サンプル%%   ノード/サンプル   レイ/サンプル   ノードの割合%%\n");
         for (size_t k = 1; k < n_pc; ++k) {
             const PathCost& c = t[k];
             if (c.samples <= 0) continue;
@@ -2247,6 +2407,14 @@ int main(int argc, char** argv) {
                   << bvh.tris.size() << " refs" << std::endl;
     std::cout << "BVH: " << bvh.nodes.size() << " nodes, depth " << bvh.max_depth << ", built in "
               << (int)((omp_get_wtime() - t_build) * 1000) << " ms" << std::endl;
+    if (LIGHT_BUFFER) {
+        double t_lb = omp_get_wtime();
+        g_lb_key.build(bvh, KEY_DIR, LIGHT_BUFFER_RES);
+        g_lb_rim.build(bvh, RIM_DIR, LIGHT_BUFFER_RES);
+        std::cout << "LightBuffer: key " << g_lb_key.gu << "x" << g_lb_key.gv << " cells / " << g_lb_key.idx.size()
+                  << " entries, rim " << g_lb_rim.gu << "x" << g_lb_rim.gv << " / " << g_lb_rim.idx.size()
+                  << " entries, built in " << (int)((omp_get_wtime() - t_lb) * 1000) << " ms" << std::endl;
+    }
     if (bvh.max_depth >= BVH::STACK_SIZE) {
         std::cerr << "BVH が深すぎます（" << bvh.max_depth << "）。STACK_SIZE を増やしてください" << std::endl;
         return 1;
