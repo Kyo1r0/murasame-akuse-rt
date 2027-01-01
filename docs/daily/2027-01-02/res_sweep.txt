@@ -1,0 +1,6 @@
+# LIGHT_BUFFER_RES（マスの数、長い辺）を変えたとき。32 512 512 icon の描画時間（2 回）と、--heatmap=path の「1本あたり三角形」。既定は 512
+res=128 built in 14 ms | 描画 1.15 s 描画 0.96 s | 三角形 17.58 個
+res=256 built in 24 ms | 描画 1.10 s 描画 1.15 s | 三角形 8.24 個
+res=512 built in 76 ms | 描画 1.10 s 描画 0.85 s | 三角形 4.38 個
+res=1024 built in 233 ms | 描画 0.93 s 描画 1.07 s | 三角形 2.67 個
+res=2048 built in 716 ms | 描画 1.07 s 描画 1.07 s | 三角形 1.86 個
